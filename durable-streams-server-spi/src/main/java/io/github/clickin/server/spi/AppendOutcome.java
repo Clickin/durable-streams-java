@@ -18,6 +18,8 @@ public final class AppendOutcome {
         NOT_SUPPORTED,
         /** Content-Type mismatch or other conflict. */
         CONFLICT,
+        /** Append rejected because the stream is closed; nextOffset is its final offset. */
+        CLOSED,
         /** Invalid request data. */
         BAD_REQUEST
     }

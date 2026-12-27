@@ -12,6 +12,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.sse.OutboundSseEvent;
 import jakarta.ws.rs.sse.Sse;
+import org.jboss.resteasy.reactive.PathPart;
 
 import java.io.ByteArrayInputStream;
 import java.net.URI;
@@ -94,7 +95,8 @@ public final class DurableStreamsQuarkusAdapter {
             return builder.entity(bytes.bytes()).build();
         }
         if (body instanceof ResponseBody.FileRegion region) {
-            return builder.entity(openRegionStream(region.region())).build();
+            var file = region.region();
+            return builder.entity(new PathPart(file.path(), file.position(), file.length())).build();
         }
         if (body instanceof ResponseBody.Sse sseBody) {
             return builder.entity(toSseStream(sseBody.publisher())).build();
@@ -121,7 +123,7 @@ public final class DurableStreamsQuarkusAdapter {
             public void onNext(SseFrame item) {
                 try {
                     output.write(item.render().getBytes(StandardCharsets.UTF_8));
-                    output.flush();
+                    if ("control".equals(item.event())) output.flush();
                 } catch (java.io.IOException e) {
                     if (subscription != null) {
                         subscription.cancel();
@@ -145,42 +147,6 @@ public final class DurableStreamsQuarkusAdapter {
             done.await();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        }
-    }
-
-    private static java.io.InputStream openRegionStream(io.github.clickin.server.spi.ReadOutcome.FileRegion region) {
-        try {
-            java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(region.path(), java.nio.file.StandardOpenOption.READ);
-            channel.position(region.position());
-            java.io.InputStream in = java.nio.channels.Channels.newInputStream(channel);
-            return new java.io.FilterInputStream(in) {
-                private long remaining = region.length();
-
-                @Override
-                public int read() throws java.io.IOException {
-                    if (remaining <= 0) return -1;
-                    int value = super.read();
-                    if (value >= 0) remaining--;
-                    return value;
-                }
-
-                @Override
-                public int read(byte[] b, int off, int len) throws java.io.IOException {
-                    if (remaining <= 0) return -1;
-                    int toRead = (int) Math.min(len, remaining);
-                    int read = super.read(b, off, toRead);
-                    if (read > 0) remaining -= read;
-                    return read;
-                }
-
-                @Override
-                public void close() throws java.io.IOException {
-                    super.close();
-                    channel.close();
-                }
-            };
-        } catch (java.io.IOException e) {
-            return java.io.InputStream.nullInputStream();
         }
     }
 }

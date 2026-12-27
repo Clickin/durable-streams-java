@@ -24,6 +24,8 @@ public final class ServerResponse {
     public ServerResponse(int status, ResponseBody body) {
         this.status = status;
         this.body = body;
+        header("X-Content-Type-Options", "nosniff");
+        header("Cross-Origin-Resource-Policy", "same-origin");
     }
 
     public int status() {

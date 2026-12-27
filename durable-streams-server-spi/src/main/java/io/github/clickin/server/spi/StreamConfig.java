@@ -10,6 +10,7 @@ import java.util.Optional;
  */
 public final class StreamConfig {
     private final io.github.clickin.core.StreamConfig delegate;
+    private final boolean closed;
 
     /**
      * Creates a new stream configuration.
@@ -19,12 +20,22 @@ public final class StreamConfig {
      * @param expiresAt the absolute expiration (optional)
      */
     public StreamConfig(String contentType, Long ttlSeconds, Instant expiresAt) {
+        this(contentType, ttlSeconds, expiresAt, false);
+    }
+
+    public StreamConfig(String contentType, Long ttlSeconds, Instant expiresAt, boolean closed) {
+        this.closed = closed;
         this.delegate = new io.github.clickin.core.StreamConfig(contentType, ttlSeconds, expiresAt);
     }
 
 
     public io.github.clickin.core.StreamConfig unwrap() {
         return delegate;
+    }
+
+    /** Whether the stream should be created closed. */
+    public boolean closed() {
+        return closed;
     }
 
     public String contentType() {

@@ -49,17 +49,27 @@ public final class ReferenceStreamStore implements StreamStore {
         Objects.requireNonNull(config, "config");
 
         Instant now = clock.instant();
-        StreamState s = streams.compute(url, (u, existing) -> {
-            if (existing == null) return StreamState.createNew(config, codecRegistry, offsetGenerator, clock, now);
-            if (existing.isExpired(now)) return StreamState.createNew(config, codecRegistry, offsetGenerator, clock, now);
-            return existing;
-        });
+        StreamState existing = streams.get(url);
+        if (existing != null && !existing.isExpired(now)) return existing.existing(config, now);
 
-        return s.createOutcomeFor(config, initialBody, now);
+        // Publish only after the initial body has been validated and applied.
+        StreamState fresh = StreamState.createNew(config, codecRegistry, offsetGenerator, clock, now);
+        if (initialBody != null) {
+            fresh.codec.applyInitial(fresh.state, initialBody);
+            fresh.nextOffset = offsetGenerator.next(fresh.nextOffset, fresh.codec.size(fresh.state));
+        }
+        StreamState selected = streams.compute(url, (u, old) -> old == null || old.isExpired(now) ? fresh : old);
+        if (selected != fresh) return selected.existing(config, now);
+        return new CreateOutcome(CreateOutcome.Status.CREATED, fresh.snapshotMeta(now), fresh.nextOffset);
     }
 
     @Override
     public AppendOutcome append(URI url, String contentType, String streamSeq, InputStream body) throws Exception {
+        return append(url, contentType, streamSeq, body, false);
+    }
+
+    @Override
+    public AppendOutcome append(URI url, String contentType, String streamSeq, InputStream body, boolean close) throws Exception {
         StreamState s = streams.get(url);
         if (s == null) return new AppendOutcome(AppendOutcome.Status.NOT_FOUND, null, "stream not found");
         Instant now = clock.instant();
@@ -67,12 +77,13 @@ public final class ReferenceStreamStore implements StreamStore {
             streams.remove(url, s);
             return new AppendOutcome(AppendOutcome.Status.NOT_FOUND, null, "stream not found");
         }
+        if (close && body == null) return s.append(streamSeq, null, true, now);
         if (contentType == null || contentType.isBlank()) return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, "missing Content-Type");
         if (!normalizeContentType(s.meta.config().contentType()).equals(normalizeContentType(contentType))) {
             return new AppendOutcome(AppendOutcome.Status.CONFLICT, null, "content-type mismatch");
         }
         if (body == null) return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, "empty body");
-        return s.append(streamSeq, body);
+        return s.append(streamSeq, body, close, now);
     }
 
     @Override
@@ -89,7 +100,12 @@ public final class ReferenceStreamStore implements StreamStore {
             streams.remove(url, s);
             return Optional.empty();
         }
-        return Optional.of(s.snapshotMeta(now));
+        s.lock.lock();
+        try {
+            return Optional.of(s.snapshotMeta(now));
+        } finally {
+            s.lock.unlock();
+        }
     }
 
     @Override
@@ -103,7 +119,7 @@ public final class ReferenceStreamStore implements StreamStore {
         }
 
         int limit = maxBytesOrMessages <= 0 ? (s.isJson() ? DEFAULT_MAX_MESSAGES : DEFAULT_MAX_BYTES) : maxBytesOrMessages;
-        return s.read(startOffset, limit);
+        return s.read(startOffset, limit, now);
     }
 
     @Override
@@ -148,10 +164,10 @@ public final class ReferenceStreamStore implements StreamStore {
         private final StreamCodec.State state;
         private final OffsetGenerator offsetGenerator;
         private final Clock clock;
-        private final Instant expiresAt;
+        private volatile Instant expiresAt;
         private Offset nextOffset;
         private String lastSeq;
-        private boolean createdOnce;
+        private boolean closed;
 
         private StreamState(
                 StreamMetadata meta,
@@ -163,6 +179,7 @@ public final class ReferenceStreamStore implements StreamStore {
                 Instant expiresAt
         ) {
             this.meta = meta;
+            this.closed = meta.config().closed();
             this.codec = codec;
             this.state = state;
             this.nextOffset = nextOffset;
@@ -203,52 +220,45 @@ public final class ReferenceStreamStore implements StreamStore {
                 ttlSecondsRemaining = calculateTtlRemaining(expiresAt, now);
             }
             Instant expiresAtHeader = meta.config().expiresAt().orElse(null);
-            return new StreamMetadata(meta.internalStreamId(), meta.config(), nextOffset, ttlSecondsRemaining, expiresAtHeader);
+            return new StreamMetadata(meta.internalStreamId(), meta.config(), nextOffset, ttlSecondsRemaining, expiresAtHeader, closed);
         }
 
         boolean isExpired(Instant now) {
             return expiresAt != null && !expiresAt.isAfter(now);
         }
 
-        CreateOutcome createOutcomeFor(StreamConfig requested, InputStream initialBody, Instant now) throws Exception {
-            if (!sameConfig(meta.config(), requested)) {
-                return new CreateOutcome(CreateOutcome.Status.EXISTS_CONFLICT, snapshotMeta(now), nextOffset);
-            }
-
+        CreateOutcome existing(StreamConfig requested, Instant now) {
             lock.lock();
             try {
-                if (codec.size(state) == 0 && initialBody != null) {
-                    codec.applyInitial(state, initialBody);
-                    nextOffset = offsetGenerator.next(nextOffset, codec.size(state));
-                    dataArrived.signalAll();
-                }
-
-                boolean first = !createdOnce;
-                createdOnce = true;
-                return new CreateOutcome(first ? CreateOutcome.Status.CREATED : CreateOutcome.Status.EXISTS_MATCH, snapshotMeta(now), nextOffset);
+                boolean match = sameConfig(meta.config(), requested) && closed == requested.closed();
+                return new CreateOutcome(match ? CreateOutcome.Status.EXISTS_MATCH : CreateOutcome.Status.EXISTS_CONFLICT,
+                        snapshotMeta(now), nextOffset);
             } finally {
                 lock.unlock();
             }
         }
 
-
-        AppendOutcome append(String streamSeq, InputStream body) throws Exception {
+        AppendOutcome append(String streamSeq, InputStream body, boolean close, Instant now) throws Exception {
             lock.lock();
             try {
-                if (streamSeq != null) {
-                    if (lastSeq != null && streamSeq.compareTo(lastSeq) <= 0) {
-                        return new AppendOutcome(AppendOutcome.Status.CONFLICT, null, "Stream-Seq regression");
+                if (closed) {
+                    return new AppendOutcome(close && body == null ? AppendOutcome.Status.APPENDED : AppendOutcome.Status.CLOSED,
+                            nextOffset, null);
+                }
+                if (streamSeq != null && lastSeq != null && streamSeq.compareTo(lastSeq) <= 0) {
+                    return new AppendOutcome(AppendOutcome.Status.CONFLICT, null, "Stream-Seq regression");
+                }
+                if (body != null) {
+                    try {
+                        codec.append(state, body);
+                    } catch (IllegalArgumentException iae) {
+                        return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, iae.getMessage());
                     }
-                    lastSeq = streamSeq;
+                    nextOffset = offsetGenerator.next(nextOffset, codec.size(state));
                 }
-
-                try {
-                    codec.append(state, body);
-                } catch (IllegalArgumentException iae) {
-                    return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, iae.getMessage());
-                }
-
-                nextOffset = offsetGenerator.next(nextOffset, codec.size(state));
+                if (streamSeq != null) lastSeq = streamSeq;
+                closed = close;
+                renewTtl(now);
                 dataArrived.signalAll();
                 return new AppendOutcome(AppendOutcome.Status.APPENDED, nextOffset, null);
             } finally {
@@ -256,7 +266,14 @@ public final class ReferenceStreamStore implements StreamStore {
             }
         }
 
-        ReadOutcome read(Offset startOffset, int limit) throws Exception {
+        private void renewTtl(Instant now) {
+            meta.config().ttlSeconds().ifPresent(ttl -> {
+                Instant expiry = now.plusSeconds(ttl);
+                if (expiry.isAfter(expiresAt)) expiresAt = expiry;
+            });
+        }
+
+        ReadOutcome read(Offset startOffset, int limit, Instant now) throws Exception {
             if (isExpired(clock.instant())) {
                 return new ReadOutcome(ReadOutcome.Status.NOT_FOUND, null, null, null, false, null, null);
             }
@@ -264,15 +281,21 @@ public final class ReferenceStreamStore implements StreamStore {
             long pos = decodeStart(startOffset);
             if (pos < 0) return new ReadOutcome(ReadOutcome.Status.BAD_REQUEST, null, null, null, false, null, null);
 
-            long tail = codec.size(state);
-            long start = Math.min(pos, tail);
+            lock.lock();
+            try {
+                long tail = codec.size(state);
+                long start = Math.min(pos, tail);
 
-            StreamCodec.ReadChunk chunk = codec.read(state, start, limit);
-            Offset next = offsetGenerator.next(nextOffset, chunk.nextPosition());
-            Offset startOffsetForEtag = offsetGenerator.next(nextOffset, start);
-            String etag = "\"" + meta.internalStreamId() + ":" + startOffsetForEtag.value() + ":" + next.value() + "\"";
+                StreamCodec.ReadChunk chunk = codec.read(state, start, limit);
+                renewTtl(now);
+                Offset next = offsetGenerator.next(nextOffset, chunk.nextPosition());
+                Offset startOffsetForEtag = offsetGenerator.next(nextOffset, start);
+                String etag = "\"" + meta.internalStreamId() + ":" + startOffsetForEtag.value() + ":" + next.value() + (closed ? ":closed" : "") + "\"";
 
-            return new ReadOutcome(ReadOutcome.Status.OK, chunk.body(), meta.config().contentType(), next, chunk.upToDate(), etag, null);
+                return new ReadOutcome(ReadOutcome.Status.OK, chunk.body(), meta.config().contentType(), next, chunk.upToDate(), etag, null, closed && chunk.upToDate());
+            } finally {
+                lock.unlock();
+            }
         }
 
         boolean await(Offset startOffset, Duration timeout) throws Exception {
@@ -280,13 +303,13 @@ public final class ReferenceStreamStore implements StreamStore {
             lock.lock();
             try {
                 long tail = codec.size(state);
-                if (pos < tail) return true;
+                if (closed || pos < tail) return true;
 
                 long nanos = timeout.toNanos();
                 while (nanos > 0) {
                     nanos = dataArrived.awaitNanos(nanos);
                     long newTail = codec.size(state);
-                    if (pos < newTail) return true;
+                    if (closed || pos < newTail) return true;
                 }
                 return false;
             } finally {
@@ -339,28 +362,22 @@ public final class ReferenceStreamStore implements StreamStore {
         @Override
         public void applyInitial(State state, InputStream body) throws Exception {
             if (body == null) return;
-            byte[] bytes = readAll(body);
-            if (bytes.length == 0) return;
-            ((ByteState) state).append(bytes);
+            ((ByteState) state).writeBytes(body.readAllBytes());
         }
 
         @Override
         public void append(State state, InputStream body) throws Exception {
-            byte[] bytes = readAll(body);
+            byte[] bytes = body.readAllBytes();
             if (bytes.length == 0) throw new IllegalArgumentException("empty body");
-            ((ByteState) state).append(bytes);
+            ((ByteState) state).writeBytes(bytes);
         }
 
         @Override
         public ReadChunk read(State state, long start, int limit) {
             ByteState st = (ByteState) state;
-            byte[] all = st.bytes();
-            if (start >= all.length) {
-                return new ReadChunk(new byte[0], all.length, true);
-            }
-            int end = (int) Math.min(all.length, start + limit);
-            byte[] chunk = Arrays.copyOfRange(all, (int) start, end);
-            return new ReadChunk(chunk, end, end >= all.length);
+            int from = (int) Math.min(st.size(), Math.max(0, start));
+            int end = from + Math.min(st.size() - from, Math.max(0, limit));
+            return new ReadChunk(st.slice(from, end), end, end == st.size());
         }
 
         @Override
@@ -368,27 +385,9 @@ public final class ReferenceStreamStore implements StreamStore {
             return ((ByteState) state).size();
         }
 
-        private static byte[] readAll(InputStream body) throws Exception {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int r;
-            while ((r = body.read(buf)) >= 0) out.write(buf, 0, r);
-            return out.toByteArray();
-        }
-
-        private static final class ByteState implements State {
-            private final ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-            private void append(byte[] bytes) throws Exception {
-                out.write(bytes);
-            }
-
-            private long size() {
-                return out.size();
-            }
-
-            private byte[] bytes() {
-                return out.toByteArray();
+        private static final class ByteState extends ByteArrayOutputStream implements State {
+            byte[] slice(int from, int end) {
+                return Arrays.copyOfRange(buf, from, end);
             }
         }
     }

@@ -9,6 +9,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.net.http.HttpClient;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -54,13 +56,18 @@ class JdkDurableStreamsClientTest {
     void appendReturnsNextOffset() throws Exception {
         server.enqueue(new MockResponse()
                 .setResponseCode(204)
-                .addHeader("Stream-Next-Offset", "def"));
+                .addHeader("Stream-Next-Offset", "def")
+                .addHeader("Producer-Epoch", "17")
+                .addHeader("Producer-Seq", "3"));
 
         AppendRequest request = new AppendRequest(server.url("/stream/test").uri(), "application/json", Map.of(), new java.io.ByteArrayInputStream("x".getBytes()));
         AppendResult result = client.append(request);
 
         assertThat(result.status()).isEqualTo(204);
         assertThat(result.nextOffset().value()).isEqualTo("def");
+        assertThat(result.producerEpoch()).isEqualTo(17L);
+        assertThat(result.producerSeq()).isEqualTo(3L);
+        assertThat(result.streamClosed()).isFalse();
     }
 
     @Test
@@ -70,6 +77,7 @@ class JdkDurableStreamsClientTest {
                 .setResponseCode(200)
                 .addHeader("Content-Type", "application/json")
                 .addHeader("Stream-Next-Offset", "o1")
+                .addHeader("Stream-Closed", "true")
                 .addHeader("Stream-TTL", "60")
                 .addHeader("Stream-Expires-At", expiresAt.toString()));
 
@@ -78,8 +86,26 @@ class JdkDurableStreamsClientTest {
         assertThat(result.status()).isEqualTo(200);
         assertThat(result.contentType()).isEqualTo("application/json");
         assertThat(result.nextOffset().value()).isEqualTo("o1");
+        assertThat(result.streamClosed()).isTrue();
         assertThat(result.ttlSeconds()).isEqualTo(60L);
         assertThat(result.expiresAt()).isEqualTo(expiresAt);
+    }
+
+    @Test
+    void closedStreamReportsCompletionAndRejectsAppends() throws Exception {
+        server.enqueue(new MockResponse().addHeader("Stream-Closed", "true").setBody("tail"));
+        server.enqueue(new MockResponse().setResponseCode(409).addHeader("Stream-Closed", "true"));
+        var uri = server.url("/stream/test").uri();
+
+        ReadResult read = client.readCatchUp(new ReadRequest(uri, Offset.beginning(), null));
+        assertThat(read.streamClosed()).isTrue();
+        assertThat(read.upToDate()).isTrue();
+        assertThat(read.body()).isEqualTo("tail".getBytes(StandardCharsets.UTF_8));
+
+        AppendResult append = client.append(new AppendRequest(uri, "text/plain", Map.of(),
+                new java.io.ByteArrayInputStream(new byte[]{1})));
+        assertThat(append.status()).isEqualTo(409);
+        assertThat(append.streamClosed()).isTrue();
     }
 
     @Test
@@ -131,10 +157,47 @@ class JdkDurableStreamsClientTest {
     }
 
     @Test
+    void longPollCompletesAtClosedTailWithoutPollingAgain() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(204)
+                .addHeader("Stream-Next-Offset", "end").addHeader("Stream-Closed", "true"));
+        TestSubscriber subscriber = new TestSubscriber(0);
+        client.subscribeLongPoll(new LiveLongPollRequest(server.url("/stream/test").uri(),
+                new Offset("end"), null, null)).subscribe(subscriber);
+
+        assertThat(subscriber.completed.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(subscriber.events()).containsExactly(new StreamEvent.Control(new Offset("end"), null));
+        assertThat(server.getRequestCount()).isEqualTo(1);
+    }
+
+    @Test
+    void sseDecodesMultilineBinaryDataBeforeCompletingAtClosedTail() throws Exception {
+        server.enqueue(new MockResponse().addHeader("Content-Type", "image/png"));
+        server.enqueue(new MockResponse().addHeader("Stream-SSE-Data-Encoding", "base64").setBody("""
+                event: data
+                data: AP
+                data: 8=
+
+                event: control
+                data: {"streamNextOffset":"end","streamClosed":true}
+
+                """));
+        TestSubscriber subscriber = new TestSubscriber(0);
+        client.subscribeSse(new LiveSseRequest(server.url("/stream/test").uri(), Offset.beginning()))
+                .subscribe(subscriber);
+
+        assertThat(subscriber.completed.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(subscriber.events()).containsExactly(
+                new StreamEvent.Data(ByteBuffer.wrap(new byte[]{0, (byte) 0xff}), "image/png"),
+                new StreamEvent.Control(new Offset("end"), null));
+        assertThat(server.getRequestCount()).isEqualTo(2);
+    }
+
+    @Test
     void sseParsesDataAndControl() throws Exception {
         String body = """
                 event: data
-                data: hello
+                data:  hello\s
+                data:
                 
                 event: control
                 data: {"streamNextOffset":"o4","streamCursor":"c2"}
@@ -157,7 +220,8 @@ class JdkDurableStreamsClientTest {
         assertThat(subscriber.await(1, TimeUnit.SECONDS)).isTrue();
 
         assertThat(subscriber.events()).hasSize(2);
-        assertThat(subscriber.events().get(0)).isInstanceOf(StreamEvent.Data.class);
+        StreamEvent.Data data = (StreamEvent.Data) subscriber.events().get(0);
+        assertThat(StandardCharsets.UTF_8.decode(data.bytes()).toString()).isEqualTo(" hello \n");
         assertThat(subscriber.events().get(1)).isInstanceOf(StreamEvent.Control.class);
         StreamEvent.Control control = (StreamEvent.Control) subscriber.events().get(1);
         assertThat(control.streamNextOffset().value()).isEqualTo("o4");
@@ -167,6 +231,7 @@ class JdkDurableStreamsClientTest {
     private static final class TestSubscriber implements Flow.Subscriber<StreamEvent> {
         private final List<StreamEvent> events = new ArrayList<>();
         private final CountDownLatch latch;
+        private final CountDownLatch completed = new CountDownLatch(1);
         private Flow.Subscription subscription;
 
         private TestSubscriber(int expected) {
@@ -182,10 +247,8 @@ class JdkDurableStreamsClientTest {
         @Override
         public void onNext(StreamEvent item) {
             events.add(item);
+            if (latch.getCount() == 1) subscription.cancel();
             latch.countDown();
-            if (latch.getCount() == 0 && subscription != null) {
-                subscription.cancel();
-            }
         }
 
         @Override
@@ -194,6 +257,7 @@ class JdkDurableStreamsClientTest {
 
         @Override
         public void onComplete() {
+            completed.countDown();
         }
 
         private boolean await(long timeout, TimeUnit unit) throws InterruptedException {

@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test:server": "vitest run server-conformance.test.mjs",
+    "test:server": "vitest run server-conformance.test.mjs --exclude fileserver-conformance.test.mjs",
     "test:fileserver": "vitest run fileserver-conformance.test.mjs",
     "test:client": "vitest run client-conformance.test.mjs",
     "test:micronaut": "vitest run micronaut-conformance.test.mjs",
@@ -18,8 +18,8 @@
   "license": "ISC",
   "type": "module",
   "devDependencies": {
-    "@durable-streams/client-conformance-tests": "^0.1.4",
-    "@durable-streams/server-conformance-tests": "^0.1.4",
+    "@durable-streams/client-conformance-tests": "^0.2.13",
+    "@durable-streams/server-conformance-tests": "^0.3.7",
     "vitest": "^4.0.16"
   }
 }

@@ -2,6 +2,14 @@ package io.github.clickin.server.spi;
 
 import io.github.clickin.core.Offset;
 
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -29,6 +37,7 @@ public final class ReadOutcome {
     private final String etag;
     private final Optional<String> streamCursor;
     private final FileRegion fileRegion;
+    private final boolean closed;
 
     /**
      * Creates a new read outcome with in-memory body.
@@ -75,6 +84,17 @@ public final class ReadOutcome {
             String streamCursor,
             FileRegion fileRegion
     ) {
+        this(status, body, contentType, nextOffset, upToDate, etag, streamCursor, fileRegion, false);
+    }
+
+    public ReadOutcome(Status status, byte[] body, String contentType, Offset nextOffset, boolean upToDate,
+                       String etag, String streamCursor, boolean closed) {
+        this(status, body, contentType, nextOffset, upToDate, etag, streamCursor, null, closed);
+    }
+
+    public ReadOutcome(Status status, byte[] body, String contentType, Offset nextOffset, boolean upToDate,
+                       String etag, String streamCursor, FileRegion fileRegion, boolean closed) {
+        this.closed = closed;
         this.status = Objects.requireNonNull(status, "status");
         this.body = body;
         this.contentType = contentType;
@@ -107,6 +127,11 @@ public final class ReadOutcome {
         return upToDate;
     }
 
+    /** Closure as of this read. Only signal EOF to the reader when also up to date. */
+    public boolean closed() {
+        return closed;
+    }
+
     public String etag() {
         return etag;
     }
@@ -123,7 +148,63 @@ public final class ReadOutcome {
         public FileRegion {
             Objects.requireNonNull(path, "path");
             if (position < 0) throw new IllegalArgumentException("position must be non-negative");
-            if (length < 0) throw new IllegalArgumentException("length must be non-negative");
+            if (length < 0 || position > Long.MAX_VALUE - length) throw new IllegalArgumentException("invalid region length");
+        }
+
+        /** Blocking fallback for transports without a native file-region API. Does not close the output. */
+        public void writeTo(OutputStream output) throws IOException {
+            try (FileChannel file = FileChannel.open(path)) {
+                var target = Channels.newChannel(output);
+                long end = position + length;
+                for (long offset = position; offset < end; ) {
+                    long written = file.transferTo(offset, end - offset, target);
+                    if (written == 0) throw new EOFException("Incomplete file region");
+                    offset += written;
+                }
+            }
+        }
+
+        /** For adapters that require an InputStream. The consumer owns the returned stream. */
+        public InputStream openStream() {
+            try {
+                InputStream file = Files.newInputStream(path);
+                try {
+                    file.skipNBytes(position);
+                } catch (IOException failure) {
+                    file.close();
+                    throw failure;
+                }
+                return new InputStream() {
+                    private int remaining = length;
+
+                    @Override
+                    public int read() throws IOException {
+                        if (remaining == 0) return -1;
+                        int value = file.read();
+                        if (value < 0) throw new EOFException("Incomplete file region");
+                        remaining--;
+                        return value;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        Objects.checkFromIndexSize(off, len, b.length);
+                        if (len == 0) return 0;
+                        if (remaining == 0) return -1;
+                        int n = file.read(b, off, Math.min(len, remaining));
+                        if (n < 0) throw new EOFException("Incomplete file region");
+                        remaining -= n;
+                        return n;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        file.close();
+                    }
+                };
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
         }
     }
 

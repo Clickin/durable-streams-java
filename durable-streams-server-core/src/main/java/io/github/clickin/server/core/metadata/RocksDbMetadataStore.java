@@ -79,9 +79,7 @@ public final class RocksDbMetadataStore implements MetadataStore {
     public void put(java.net.URI url, FileStreamMetadata meta) {
         Objects.requireNonNull(url, "url");
         Objects.requireNonNull(meta, "meta");
-        ByteBuffer buffer = encodeValue(meta);
-        byte[] value = new byte[buffer.remaining()];
-        buffer.get(value);
+        byte[] value = encodeValue(meta);
         try {
             db.put(encodeKey(url.toString()), value);
         } catch (RocksDBException e) {
@@ -115,7 +113,7 @@ public final class RocksDbMetadataStore implements MetadataStore {
         return key.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static ByteBuffer encodeValue(FileStreamMetadata meta) {
+    private static byte[] encodeValue(FileStreamMetadata meta) {
         String streamId = meta.streamId();
         String contentType = meta.config().contentType();
         String nextOffset = meta.nextOffset().value();
@@ -131,7 +129,7 @@ public final class RocksDbMetadataStore implements MetadataStore {
                 + (ttlSeconds == null ? 0 : Long.BYTES)
                 + (configExpiresAt == null ? 0 : Long.BYTES)
                 + (expiresAt == null ? 0 : Long.BYTES)
-                + sizeOfString(lastSeq);
+                + (lastSeq == null ? 0 : sizeOfString(lastSeq));
 
         ByteBuffer buffer = ByteBuffer.allocate(size);
         byte flags = 0;
@@ -139,6 +137,8 @@ public final class RocksDbMetadataStore implements MetadataStore {
         if (configExpiresAt != null) flags |= 0x02;
         if (expiresAt != null) flags |= 0x04;
         if (lastSeq != null) flags |= 0x08;
+        if (meta.closed()) flags |= 0x10;
+        if (meta.config().closed()) flags |= 0x20;
         buffer.put(flags);
 
         writeString(buffer, streamId);
@@ -150,8 +150,7 @@ public final class RocksDbMetadataStore implements MetadataStore {
         if (expiresAt != null) buffer.putLong(expiresAt.toEpochMilli());
         if (lastSeq != null) writeString(buffer, lastSeq);
 
-        buffer.flip();
-        return buffer;
+        return buffer.array();
     }
 
     private static FileStreamMetadata decodeValue(ByteBuffer buffer) {
@@ -180,8 +179,8 @@ public final class RocksDbMetadataStore implements MetadataStore {
             lastSeq = readString(buffer);
         }
 
-        StreamConfig config = new StreamConfig(contentType, ttlSeconds, configExpiresAt);
-        return new FileStreamMetadata(streamId, config, new Offset(nextOffset), expiresAt, lastSeq);
+        StreamConfig config = new StreamConfig(contentType, ttlSeconds, configExpiresAt, (flags & 0x20) != 0);
+        return new FileStreamMetadata(streamId, config, new Offset(nextOffset), expiresAt, lastSeq, (flags & 0x10) != 0);
     }
 
     private static void writeString(ByteBuffer buffer, String value) {

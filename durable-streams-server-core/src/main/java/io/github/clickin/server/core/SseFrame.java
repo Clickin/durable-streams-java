@@ -33,9 +33,11 @@ public final class SseFrame {
         StringBuilder sb = new StringBuilder();
         sb.append("event: ").append(event).append("\n");
         // data can include newlines; each line must be prefixed with "data:"
-        String[] lines = data.split("\r?\n", -1);
+        String[] lines = data.split("\r\n|\r|\n", -1);
         for (String line : lines) {
-            sb.append("data: ").append(line).append("\n");
+            sb.append("data:");
+            if (line.startsWith(" ")) sb.append(' '); // SSE parsers strip one optional space.
+            sb.append(line).append('\n');
         }
         sb.append("\n");
         return sb.toString();

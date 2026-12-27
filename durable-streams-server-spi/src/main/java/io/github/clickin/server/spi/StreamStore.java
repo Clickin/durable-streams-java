@@ -39,6 +39,16 @@ public interface StreamStore {
     AppendOutcome append(URI url, String contentType, String streamSeq, InputStream body) throws Exception;
 
     /**
+     * Append and optionally close atomically. A null body with close=true is an
+     * idempotent close-only write; it does not require a matching content type.
+     * Return APPENDED on success, or CLOSED with the tail for writes after close.
+     */
+    default AppendOutcome append(URI url, String contentType, String streamSeq, InputStream body, boolean close) throws Exception {
+        if (!close) return append(url, contentType, streamSeq, body);
+        return new AppendOutcome(AppendOutcome.Status.NOT_SUPPORTED, null, "stream closure not supported");
+    }
+
+    /**
      * Delete a stream.
      *
      * @param url the stream URL
@@ -70,12 +80,12 @@ public interface StreamStore {
     /**
      * Await new data becoming available at or beyond the given offset.
      *
-     * <p>This method blocks until data is available or the timeout is reached.
+     * <p>This method blocks until data is available, the stream is closed, or the timeout is reached.
      *
      * @param url the stream URL
      * @param startOffset the offset we are interested in
      * @param timeout the maximum time to wait
-     * @return true if data became available, false if timeout
+     * @return true if data became available or the stream closed, false if timeout
      * @throws Exception if an error occurs
      */
     boolean await(URI url, Offset startOffset, Duration timeout) throws Exception;

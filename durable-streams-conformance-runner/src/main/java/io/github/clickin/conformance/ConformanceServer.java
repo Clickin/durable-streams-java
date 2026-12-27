@@ -32,13 +32,16 @@ public final class ConformanceServer {
         DurableStreamsHandler handler = DurableStreamsHandler.builder(new InMemoryStreamStore())
                 .cursorPolicy(new CursorPolicy(Clock.systemUTC()))
                 .cachePolicy(CachePolicy.defaultPrivate())
-                .longPollTimeout(Duration.ofSeconds(25))
+                .longPollTimeout(Duration.ofSeconds(2))
                 .sseMaxDuration(Duration.ofSeconds(60))
                 .maxChunkSize(64 * 1024)
                 .clock(Clock.systemUTC())
                 .build();
 
         Javalin app = Javalin.create();
+        app.options("/*", ctx -> ctx.header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Allow-Methods", "GET, HEAD")
+                .header("Access-Control-Allow-Headers", "If-None-Match").status(204));
         app.get("/*", ctx -> handle(ctx, handler));
         app.post("/*", ctx -> handle(ctx, handler));
         app.put("/*", ctx -> handle(ctx, handler));
@@ -57,6 +60,9 @@ public final class ConformanceServer {
 
         ServerResponse response = handler.handle(request);
         ctx.status(response.status());
+        if (request.method() == HttpMethod.GET || request.method() == HttpMethod.HEAD) {
+            ctx.header("Access-Control-Allow-Origin", "*");
+        }
         for (Map.Entry<String, List<String>> e : response.headers().entrySet()) {
             for (String v : e.getValue()) {
                 ctx.header(e.getKey(), v);
@@ -73,7 +79,7 @@ public final class ConformanceServer {
         }
 
         if (response.body() instanceof ResponseBody.FileRegion region) {
-            writeFileRegion(ctx, region.region());
+            region.region().writeTo(ctx.res().getOutputStream());
             return;
         }
 
@@ -115,9 +121,11 @@ public final class ConformanceServer {
             public void onNext(SseFrame item) {
                 try {
                     out.write(item.render().getBytes(StandardCharsets.UTF_8));
-                    out.flush();
+                    // Flush each batch with its offset, not between data and control.
+                    if ("control".equals(item.event())) out.flush();
                 } catch (IOException e) {
                     subscription.cancel();
+                    done.countDown();
                 }
             }
 
@@ -136,14 +144,6 @@ public final class ConformanceServer {
             done.await();
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
-        }
-    }
-
-    private static void writeFileRegion(Context ctx, io.github.clickin.server.spi.ReadOutcome.FileRegion region)
-            throws IOException {
-        try (var channel = java.nio.channels.FileChannel.open(region.path(), java.nio.file.StandardOpenOption.READ)) {
-            channel.transferTo(region.position(), region.length(),
-                    java.nio.channels.Channels.newChannel(ctx.res().getOutputStream()));
         }
     }
 }

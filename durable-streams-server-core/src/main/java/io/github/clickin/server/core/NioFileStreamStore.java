@@ -3,7 +3,6 @@ package io.github.clickin.server.core;
 import io.github.clickin.core.Offset;
 import io.github.clickin.server.spi.*;
 
-import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -38,7 +37,7 @@ public final class NioFileStreamStore implements AsyncStreamStore, AutoCloseable
     public CompletableFuture<CreateOutcome> create(URI url, StreamConfig config, ByteBuffer initialBody) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return blockingStore.create(url, config, toInputStream(initialBody));
+                return blockingStore.create(url, config, ByteBufferInputStream.wrap(initialBody));
             } catch (Exception e) {
                 throw wrapException(e);
             }
@@ -47,9 +46,14 @@ public final class NioFileStreamStore implements AsyncStreamStore, AutoCloseable
 
     @Override
     public CompletableFuture<AppendOutcome> append(URI url, String contentType, String streamSeq, ByteBuffer body) {
+        return append(url, contentType, streamSeq, body, false);
+    }
+
+    @Override
+    public CompletableFuture<AppendOutcome> append(URI url, String contentType, String streamSeq, ByteBuffer body, boolean close) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return blockingStore.append(url, contentType, streamSeq, toInputStream(body));
+                return blockingStore.append(url, contentType, streamSeq, ByteBufferInputStream.wrap(body), close);
             } catch (Exception e) {
                 throw wrapException(e);
             }
@@ -104,15 +108,6 @@ public final class NioFileStreamStore implements AsyncStreamStore, AutoCloseable
     public void close() throws Exception {
         blockingStore.close();
         executor.shutdown();
-    }
-
-    private static ByteArrayInputStream toInputStream(ByteBuffer buffer) {
-        if (buffer == null || !buffer.hasRemaining()) {
-            return null;
-        }
-        byte[] bytes = new byte[buffer.remaining()];
-        buffer.get(bytes);
-        return new ByteArrayInputStream(bytes);
     }
 
     private static RuntimeException wrapException(Exception e) {

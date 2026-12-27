@@ -11,9 +11,9 @@ import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PushbackInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -55,8 +55,7 @@ public final class DurableStreamsServlet extends HttpServlet {
     @Override
     protected void service(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         try {
-            byte[] bodyBytes = readBody(req);
-            ServerRequest engineReq = toEngineRequest(req, bodyBytes);
+            ServerRequest engineReq = toEngineRequest(req);
             ServerResponse engineResp = handler.handle(engineReq);
 
             resp.setStatus(engineResp.status());
@@ -71,7 +70,16 @@ public final class DurableStreamsServlet extends HttpServlet {
                 return;
             }
             if (body instanceof ResponseBody.FileRegion region) {
-                writeFileRegion(resp, region.region());
+                var file = region.region();
+                resp.setContentLengthLong(file.length());
+                if (Boolean.TRUE.equals(req.getAttribute("org.apache.tomcat.sendfile.support"))
+                        && !(resp instanceof jakarta.servlet.http.HttpServletResponseWrapper)) {
+                    req.setAttribute("org.apache.tomcat.sendfile.filename", file.path().toRealPath().toString());
+                    req.setAttribute("org.apache.tomcat.sendfile.start", file.position());
+                    req.setAttribute("org.apache.tomcat.sendfile.end", file.position() + file.length());
+                } else {
+                    file.writeTo(resp.getOutputStream());
+                }
                 return;
             }
             if (body instanceof ResponseBody.Sse sse) {
@@ -96,7 +104,7 @@ public final class DurableStreamsServlet extends HttpServlet {
                     public void onNext(SseFrame item) {
                         try {
                             resp.getOutputStream().write(item.render().getBytes(StandardCharsets.UTF_8));
-                            resp.getOutputStream().flush();
+                            if ("control".equals(item.event())) resp.getOutputStream().flush();
                         } catch (IOException e) {
                             subscription.cancel();
                             if (completed.compareAndSet(false, true)) {
@@ -125,7 +133,7 @@ public final class DurableStreamsServlet extends HttpServlet {
         }
     }
 
-    private static ServerRequest toEngineRequest(HttpServletRequest req, byte[] bodyBytes) throws Exception {
+    private static ServerRequest toEngineRequest(HttpServletRequest req) throws Exception {
         HttpMethod method = HttpMethod.valueOf(req.getMethod());
         URI uri = new URI(req.getRequestURL().toString() + (req.getQueryString() == null ? "" : "?" + req.getQueryString()));
 
@@ -136,28 +144,19 @@ public final class DurableStreamsServlet extends HttpServlet {
             headers.put(name, Collections.list(req.getHeaders(name)));
         }
 
-        ByteArrayInputStream body = (bodyBytes == null || bodyBytes.length == 0) ? null : new ByteArrayInputStream(bodyBytes);
+        InputStream body = method == HttpMethod.POST || method == HttpMethod.PUT ? requestBody(req) : null;
         return new ServerRequest(method, uri, headers, body);
     }
 
-    private static byte[] readBody(HttpServletRequest req) throws IOException {
-        if (req.getContentLengthLong() == 0) {
-            return new byte[0];
-        }
-        try (InputStream in = req.getInputStream()) {
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int r;
-            while ((r = in.read(buf)) >= 0) {
-                out.write(buf, 0, r);
-            }
-            return out.toByteArray();
-        }
-    }
-
-    private static void writeFileRegion(HttpServletResponse resp, io.github.clickin.server.spi.ReadOutcome.FileRegion region) throws IOException {
-        try (var channel = java.nio.channels.FileChannel.open(region.path(), java.nio.file.StandardOpenOption.READ)) {
-            channel.transferTo(region.position(), region.length(), java.nio.channels.Channels.newChannel(resp.getOutputStream()));
-        }
+    private static InputStream requestBody(HttpServletRequest req) throws IOException {
+        long length = req.getContentLengthLong();
+        if (length == 0) return null;
+        if (length > 0) return req.getInputStream();
+        // Chunked requests may have no body, which is distinct from an empty append.
+        PushbackInputStream in = new PushbackInputStream(req.getInputStream());
+        int first = in.read();
+        if (first < 0) return null;
+        in.unread(first);
+        return in;
     }
 }

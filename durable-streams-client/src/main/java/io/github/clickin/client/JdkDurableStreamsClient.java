@@ -60,7 +60,9 @@ public final class JdkDurableStreamsClient implements DurableStreamsClient {
         TransportRequest req = new TransportRequest("POST", request.streamUrl(), headers, body, null);
         TransportResponse<Void> resp = transport.sendDiscarding(req);
         Offset next = headerOffset(resp.headers(), Protocol.H_STREAM_NEXT_OFFSET);
-        return new AppendResult(resp.status(), next);
+        return new AppendResult(resp.status(), next, streamClosed(resp),
+                parseLongSafe(first(resp.headers(), "Producer-Epoch").orElse(null)),
+                parseLongSafe(first(resp.headers(), "Producer-Seq").orElse(null)));
     }
 
     @Override
@@ -71,7 +73,7 @@ public final class JdkDurableStreamsClient implements DurableStreamsClient {
         Offset next = headerOffset(resp.headers(), Protocol.H_STREAM_NEXT_OFFSET);
         Long ttl = parseLongSafe(first(resp.headers(), Protocol.H_STREAM_TTL).orElse(null));
         Instant expiresAt = parseInstantSafe(first(resp.headers(), Protocol.H_STREAM_EXPIRES_AT).orElse(null));
-        return new HeadResult(resp.status(), contentType, next, ttl, expiresAt);
+        return new HeadResult(resp.status(), contentType, next, ttl, expiresAt, streamClosed(resp));
     }
 
     @Override
@@ -93,10 +95,11 @@ public final class JdkDurableStreamsClient implements DurableStreamsClient {
         TransportResponse<byte[]> resp = transport.sendBytes(req);
         Offset next = headerOffset(resp.headers(), Protocol.H_STREAM_NEXT_OFFSET);
         String ct = first(resp.headers(), Protocol.H_CONTENT_TYPE).orElse(null);
-        boolean upToDate = Protocol.BOOL_TRUE.equalsIgnoreCase(first(resp.headers(), Protocol.H_STREAM_UP_TO_DATE).orElse("false"));
+        boolean upToDate = Headers.isTrue(first(resp.headers(), Protocol.H_STREAM_UP_TO_DATE));
         String etag = first(resp.headers(), Protocol.H_ETAG).orElse(null);
         byte[] body = resp.body() == null ? new byte[0] : resp.body();
-        return new ReadResult(resp.status(), body, ct, next, upToDate, etag);
+        boolean closed = streamClosed(resp);
+        return new ReadResult(resp.status(), body, ct, next, upToDate || closed, etag, closed);
     }
 
     @Override
@@ -130,6 +133,10 @@ public final class JdkDurableStreamsClient implements DurableStreamsClient {
     private static Offset headerOffset(Map<String, ? extends Iterable<String>> headers, String name) {
         String v = first(headers, name).orElse(null);
         return v == null ? null : new Offset(v);
+    }
+
+    static boolean streamClosed(TransportResponse<?> response) {
+        return Headers.isTrue(first(response.headers(), Protocol.H_STREAM_CLOSED));
     }
 
     private static Long parseLongSafe(String v) {

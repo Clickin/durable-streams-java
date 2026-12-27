@@ -42,7 +42,8 @@ public class DurableStreamsResource {
         this.handler = DurableStreamsHandler.builder(store)
             .cursorPolicy(new CursorPolicy(Clock.systemUTC()))
             .cachePolicy(CachePolicy.defaultPrivate())
-            .longPollTimeout(Duration.ofSeconds(25))
+            .longPollTimeout(Duration.ofSeconds(Long.parseLong(
+                System.getenv().getOrDefault("DURABLE_STREAMS_TEST_POLL_SECONDS", "25"))))
             .sseMaxDuration(Duration.ofSeconds(60))
             .build();
     }

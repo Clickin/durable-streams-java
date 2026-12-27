@@ -4,14 +4,23 @@ public final class SseUtils {
     private SseUtils() {}
 
     public static String renderControlJson(String streamNextOffset, String streamCursor) {
+        return renderControlJson(streamNextOffset, streamCursor, false, false);
+    }
+
+    static String renderControlJson(String streamNextOffset, String streamCursor, boolean upToDate, boolean closed) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"streamNextOffset\":\"");
         quoteJsonString(sb, streamNextOffset);
-        if (streamCursor != null) {
+        sb.append('"');
+        if (closed) {
+            sb.append(",\"streamClosed\":true");
+        } else if (streamCursor != null) {
             sb.append(",\"streamCursor\":\"");
             quoteJsonString(sb, streamCursor);
+            sb.append('"');
         }
-        sb.append("\"}");
+        if (upToDate) sb.append(",\"upToDate\":true");
+        sb.append('}');
         return sb.toString();
     }
 

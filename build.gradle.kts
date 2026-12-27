@@ -27,7 +27,7 @@ val rocksdbClassifier = providers.gradleProperty("rocksdbClassifier")
 
 allprojects {
     group = "io.github.clickin"
-    version = "0.1.0"
+    version = providers.gradleProperty("version").getOrElse("0.2.0")
 
     extra["rocksdbVersion"] = rocksdbVersion
     extra["rocksdbClassifier"] = rocksdbClassifier
@@ -100,7 +100,7 @@ subprojects {
                     pom {
                         name.set(project.name)
                         description.set("Java implementation of the Durable Streams protocol")
-                        url.set("https://github.com/durable-streams/durable-streams-java")
+                        url.set("https://github.com/Clickin/durable-streams-java")
                         
                         licenses {
                             license {
@@ -118,9 +118,9 @@ subprojects {
                         }
                         
                         scm {
-                            connection.set("scm:git:git://github.com/durable-streams/durable-streams-java.git")
-                            developerConnection.set("scm:git:ssh://github.com/durable-streams/durable-streams-java.git")
-                            url.set("https://github.com/durable-streams/durable-streams-java")
+                            connection.set("scm:git:https://github.com/Clickin/durable-streams-java.git")
+                            developerConnection.set("scm:git:ssh://git@github.com/Clickin/durable-streams-java.git")
+                            url.set("https://github.com/Clickin/durable-streams-java")
                         }
                     }
                 }
@@ -150,14 +150,6 @@ subprojects {
             val signingPassword = findProperty("signingPassword")?.toString() ?: System.getenv("SIGNING_PASSWORD")
             
             if (signingKey != null && signingPassword != null) {
-                // Debug: print key format (first/last 10 chars only for security)
-                val keyPreview = if (signingKey.length > 20) {
-                    "${signingKey.take(10)}...${signingKey.takeLast(10)} (${signingKey.length} chars)"
-                } else {
-                    "[key too short - invalid]"
-                }
-                logger.lifecycle("Signing enabled for ${project.name}: key=$keyPreview")
-                
                 useInMemoryPgpKeys(signingKey, signingPassword)
                 sign(the<PublishingExtension>().publications["mavenJava"])
             } else {

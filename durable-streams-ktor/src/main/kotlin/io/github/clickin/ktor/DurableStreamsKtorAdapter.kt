@@ -24,10 +24,8 @@ import io.ktor.server.response.respondTextWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
-import java.io.FilterInputStream
 import java.io.Writer
 import java.net.URI
-import java.nio.file.StandardOpenOption
 import java.util.LinkedHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Flow
@@ -97,7 +95,7 @@ object DurableStreamsKtorAdapter {
             is ResponseBody.Empty -> call.respond(status)
             is ResponseBody.Bytes -> call.respondBytes(body.bytes(), status = status)
             is ResponseBody.FileRegion -> call.respondOutputStream(status = status) {
-                openRegionStream(body.region()).copyTo(this)
+                body.region().writeTo(this)
             }
             is ResponseBody.Sse -> {
                 call.response.header(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
@@ -137,7 +135,7 @@ object DurableStreamsKtorAdapter {
                 override fun onNext(item: SseFrame) {
                     try {
                         writer.write(item.render())
-                        writer.flush()
+                        if (item.event() == "control") writer.flush()
                     } catch (ex: Exception) {
                         subscription?.cancel()
                         done.countDown()
@@ -153,39 +151,6 @@ object DurableStreamsKtorAdapter {
                 }
             })
             done.await()
-        }
-    }
-
-    private fun openRegionStream(region: io.github.clickin.server.spi.ReadOutcome.FileRegion): java.io.InputStream {
-        return try {
-            val channel = java.nio.channels.FileChannel.open(region.path(), StandardOpenOption.READ)
-            channel.position(region.position())
-            val inStream = java.nio.channels.Channels.newInputStream(channel)
-            object : FilterInputStream(inStream) {
-                private var remaining: Long = region.length().toLong()
-
-                override fun read(): Int {
-                    if (remaining <= 0) return -1
-                    val value = super.read()
-                    if (value >= 0) remaining--
-                    return value
-                }
-
-                override fun read(b: ByteArray, off: Int, len: Int): Int {
-                    if (remaining <= 0) return -1
-                    val toRead = minOf(len.toLong(), remaining).toInt()
-                    val read = super.read(b, off, toRead)
-                    if (read > 0) remaining -= read.toLong()
-                    return read
-                }
-
-                override fun close() {
-                    super.close()
-                    channel.close()
-                }
-            }
-        } catch (ex: java.io.IOException) {
-            java.io.InputStream.nullInputStream()
         }
     }
 }

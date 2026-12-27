@@ -40,7 +40,7 @@ Persistent file-based storage using Virtual Threads + blocking I/O.
 **Start server:**
 ```bash
 cd ..
-./gradlew :example-quarkus:quarkusRun --args='-Dquarkus.profile=filestore'
+DURABLE_STREAMS_STORAGE_TYPE=file ./gradlew :example-quarkus:quarkusRun
 ```
 
 **Run benchmarks:**
@@ -65,7 +65,7 @@ The upstream benchmark suite measures:
 - **Large Messages** (1MB): Measure with high concurrency
 
 ### 3. Byte Throughput
-- **Streaming**: Target 100+ MB/sec
+- **Batched append and catch-up**: 100 × 64 KiB per sample. Time writes and paginated reads separately, and check the byte count. Target 100+ MB/sec.
 
 ## Results
 
@@ -89,17 +89,17 @@ Base URL: http://127.0.0.1:4432
 
 ## Comparing Implementations
 
-Run both storage backends and compare results:
+The benchmark name does not select the server storage. Start each backend separately as shown above, and save each result before running the other:
 
 ```bash
-npm run bench:all
+npm run bench:inmemory -- --run
+cp benchmark-results.json /tmp/inmemory.json
+# Restart Quarkus with DURABLE_STREAMS_STORAGE_TYPE=file.
+npm run bench:filestore -- --run
+cp benchmark-results.json /tmp/filestore.json
 ```
 
-This runs:
-1. `bench:inmemory` - Tests raw protocol performance
-2. `bench:filestore` - Tests real-world persistent storage performance
-
-Compare the two `benchmark-results.json` outputs to see the performance difference between in-memory and file-based storage.
+Message rates count logical messages with client batching on by default, not HTTP requests. The baseline ping measures a request to `/health`, which can return 404 on the example server. The round-trip measurement checks that a single poll receives the appended 100 bytes.
 
 ## Custom Configuration
 

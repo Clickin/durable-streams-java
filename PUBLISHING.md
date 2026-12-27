@@ -147,7 +147,7 @@ Runs on every push and PR to verify publishing setup:
 Triggers on version tags (`v*`):
 - Derives version from tag name
 - Publishes signed artifacts to Maven Central Portal
-- Uses `AUTOMATIC` publishing mode for streamlined releases
+- Uses `USER_MANAGED` mode; approve the validated deployment in Central Portal.
 
 ## Artifact Structure
 

@@ -16,58 +16,19 @@ process.chdir(rootDir);
 const portEnv = process.env.CLIENT_CONFORMANCE_PORT;
 const serverPort = portEnv ? Number(portEnv) : 4438;
 
-function gradleAdapterCommand() {
-  if (isWindows) {
-    return { clientAdapter: "cmd.exe", clientArgs: ["/c", gradlew, ":durable-streams-conformance-runner:runClientAdapter", "--no-daemon"] };
-  }
-  return { clientAdapter: gradlew, clientArgs: [":durable-streams-conformance-runner:runClientAdapter", "--no-daemon"] };
-}
-
-function jarAdapterCommand() {
-  const jarPath = resolve(rootDir, "durable-streams-conformance-runner", "build", "libs", "client-adapter.jar");
-  if (isWindows) {
-    return { clientAdapter: "cmd.exe", clientArgs: ["/c", "java", "-jar", jarPath] };
-  }
-  return { clientAdapter: "java", clientArgs: ["-jar", jarPath] };
-}
-
-function buildClientAdapterJar() {
-  const command = gradleAdapterCommand();
-  const buildArgs = isWindows
-    ? ["/c", gradlew, ":durable-streams-conformance-runner:clientAdapterJar", "--no-daemon"]
-    : [":durable-streams-conformance-runner:clientAdapterJar", "--no-daemon"];
-  const buildCommand = isWindows ? "cmd.exe" : gradlew;
-  const result = spawnSync(buildCommand, buildArgs, { stdio: "inherit" });
-  if (result.status !== 0) {
-    throw new Error("Failed to build client adapter JAR");
-  }
-}
-
 test("client conformance tests", { timeout: 180000 }, async () => {
-  const primary = gradleAdapterCommand();
-  try {
-    const result = await runConformanceTests({
-      clientAdapter: primary.clientAdapter,
-      clientArgs: primary.clientArgs,
-      serverPort,
-      verbose: true,
-    });
+  const task = ":durable-streams-conformance-runner:clientAdapterJar";
+  const build = isWindows
+    ? spawnSync("cmd.exe", ["/c", gradlew, task], { stdio: "inherit" })
+    : spawnSync(gradlew, [task], { stdio: "inherit" });
+  if (build.status !== 0) throw build.error ?? new Error("Failed to build client adapter JAR");
 
-    if (result && result.failed > 0) {
-      throw new Error(`${result.failed} conformance test(s) failed`);
-    }
-  } catch (error) {
-    buildClientAdapterJar();
-    const fallback = jarAdapterCommand();
-    const result = await runConformanceTests({
-      clientAdapter: fallback.clientAdapter,
-      clientArgs: fallback.clientArgs,
-      serverPort,
-      verbose: true,
-    });
-
-    if (result && result.failed > 0) {
-      throw new Error(`${result.failed} conformance test(s) failed`);
-    }
-  }
+  const jar = resolve(rootDir, "durable-streams-conformance-runner", "build", "libs", "client-adapter.jar");
+  const result = await runConformanceTests({
+    clientAdapter: "java",
+    clientArgs: ["-jar", jar],
+    serverPort,
+    verbose: true,
+  });
+  if (result.failed > 0) throw new Error(`${result.failed} conformance test(s) failed`);
 });

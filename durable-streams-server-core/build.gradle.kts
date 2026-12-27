@@ -16,6 +16,7 @@ dependencies {
     compileOnly(libs.rocksdb)
     testRuntimeOnly("org.rocksdb:rocksdbjni:$rocksdbVersion:$rocksdbClassifier")
     testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(project(":durable-streams-json-jackson"))
     testImplementation(libs.assertj.core)
     testRuntimeOnly(libs.junit.platform.launcher)
 }

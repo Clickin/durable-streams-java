@@ -19,6 +19,7 @@ import io.github.clickin.json.spi.JsonException;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpTimeoutException;
@@ -34,7 +35,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class ClientConformanceAdapter {
@@ -47,7 +47,11 @@ public final class ClientConformanceAdapter {
 
     private final DurableStreamsClient client;
     private final Map<String, String> contentTypes = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<ProducerKey, ProducerState> producers = new LinkedHashMap<>();
     private volatile String serverUrl;
+
+    private record ProducerKey(String path, String id, long epoch) {}
+    private record ProducerState(long epoch, long seq) {}
 
     public ClientConformanceAdapter(DurableStreamsClient client) {
         this.client = client;
@@ -77,7 +81,8 @@ public final class ClientConformanceAdapter {
                         "Failed to parse command: " + e.getMessage());
             }
 
-            utf8Out.println(JSON.writeString(result));
+            // Node's line reader also treats U+2028 and U+2029 as line breaks.
+            utf8Out.println(JSON.writeString(result).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"));
 
             if ("shutdown".equals(commandType)) {
                 break;
@@ -105,7 +110,9 @@ public final class ClientConformanceAdapter {
                 case "init" -> handleInit(command);
                 case "create" -> handleCreate(command);
                 case "connect" -> handleConnect(command);
-                case "append" -> handleAppend(command);
+                case "append", "close", "idempotent-append", "idempotent-append-batch", "idempotent-close",
+                     "idempotent-detach" -> handleAppend(command);
+                case "validate" -> handleValidate(command);
                 case "read" -> handleRead(command);
                 case "head" -> handleHead(command);
                 case "delete" -> handleDelete(command);
@@ -122,6 +129,7 @@ public final class ClientConformanceAdapter {
     private Map<String, Object> handleInit(Map<String, Object> command) {
         this.serverUrl = text(command, "serverUrl");
         contentTypes.clear();
+        producers.clear();
 
         Map<String, Object> result = successNode("init");
         result.put("clientName", "durable-streams-java-jdk");
@@ -133,6 +141,7 @@ public final class ClientConformanceAdapter {
         features.put("longPoll", true);
         features.put("streaming", true);
         features.put("dynamicHeaders", false);
+        features.put("strictZeroValidation", true);
         result.put("features", features);
 
         return result;
@@ -156,7 +165,11 @@ public final class ClientConformanceAdapter {
             headers.put(Protocol.H_STREAM_EXPIRES_AT, expiresAt);
         }
 
-        CreateRequest request = new CreateRequest(uri, contentType, headers.isEmpty() ? null : headers, null);
+        if (booleanValue(command, "closed")) {
+            headers.put(Protocol.H_STREAM_CLOSED, Protocol.BOOL_TRUE);
+        }
+        CreateRequest request = new CreateRequest(uri, contentType, headers,
+                command.containsKey("data") ? new ByteArrayInputStream(decodeBody(command)) : null);
         CreateResult result = client.create(request);
 
         if (result.status() >= 400) {
@@ -194,39 +207,110 @@ public final class ClientConformanceAdapter {
         return out;
     }
 
+    private static Map<String, Object> handleValidate(Map<String, Object> command) {
+        Map<String, Object> target = mapValue(command, "target");
+        if (!"idempotent-producer".equals(text(target, "target"))) {
+            return errorNode("validate", null, "NOT_SUPPORTED", "Unknown validation target");
+        }
+        String error = producerError(target);
+        return error == null ? successNode("validate") : errorNode("validate", null, "INVALID_ARGUMENT", error);
+    }
+
+    private static String producerError(Map<String, Object> options) {
+        String id = text(options, "producerId");
+        if (id == null || id.isBlank()) return "producerId must not be empty";
+        Long epoch = longValue(options, "epoch");
+        if (epoch != null && epoch < 0) return "epoch must not be negative";
+        Long limit = longValue(options, "maxBatchBytes");
+        if (limit != null && limit <= 0) return "maxBatchBytes must be positive";
+        return null;
+    }
+
     private Map<String, Object> handleAppend(Map<String, Object> command) throws Exception {
+        String type = require(command, "type");
         String path = require(command, "path");
         URI uri = resolveStreamUri(path);
-
-        String contentType = contentTypes.get(path);
-        if (contentType == null) {
-            contentType = resolveContentTypeFallback(uri, path);
+        boolean close = "close".equals(type) || "idempotent-close".equals(type);
+        boolean batch = "idempotent-append-batch".equals(type);
+        ProducerKey key = null;
+        ProducerState producer = null;
+        if (type.startsWith("idempotent-")) {
+            String error = producerError(command);
+            if (error != null) return errorNode(type, null, "INVALID_ARGUMENT", error);
+            Long epoch = longValue(command, "epoch");
+            key = new ProducerKey(path, require(command, "producerId"), epoch == null ? 0 : epoch);
+            if ("idempotent-detach".equals(type)) {
+                producers.remove(key);
+                return Map.of("type", type, "success", true, "status", 200);
+            }
+            // Batch commands use a fresh producer so replaying a batch reuses the same tuple.
+            producer = new ProducerState(key.epoch(), 0);
+            if (!batch) producer = producers.getOrDefault(key, producer);
         }
 
+        String contentType = text(command, "contentType");
+        if (contentType == null) contentType = contentTypes.get(path);
+        if (contentType == null) contentType = resolveContentTypeFallback(uri, path);
         Map<String, String> headers = mergeHeaders(mapValue(command, "headers"));
         Long seq = longValue(command, "seq");
-        if (seq != null) {
-            headers.put(Protocol.H_STREAM_SEQ, seq.toString());
+        if (seq != null) headers.put(Protocol.H_STREAM_SEQ, seq.toString());
+        if (close) headers.put(Protocol.H_STREAM_CLOSED, Protocol.BOOL_TRUE);
+
+        byte[] body = producer != null && (batch || command.containsKey("data"))
+                ? producerBody(command, contentType) : decodeBody(command);
+        AppendResult result;
+        if (producer == null) {
+            result = append(uri, contentType, headers, body);
+        } else {
+            headers.put("Producer-Id", key.id());
+            result = appendWithProducer(uri, contentType, headers, body, producer);
+            if (result.status() == 403 && booleanValue(command, "autoClaim") && result.producerEpoch() != null) {
+                producer = new ProducerState(Math.incrementExact(result.producerEpoch()), 0);
+                result = appendWithProducer(uri, contentType, headers, body, producer);
+            }
+            if (result.status() < 300 && !batch) {
+                // Retain the closing tuple for idempotent retries of close, including its final body.
+                producers.put(key, close ? producer : new ProducerState(producer.epoch(), producer.seq() + 1));
+            }
         }
-
-        byte[] body = decodeBody(command);
-        Map<String, String> finalHeaders = headers.isEmpty() ? null : headers;
-        String finalContentType = contentType;
-
-        AppendResult result = executeWithRetries(
-                () -> client.append(new AppendRequest(uri, finalContentType, finalHeaders, new ByteArrayInputStream(body))),
-                AppendResult::status);
-
-        if (result.status() >= 400) {
-            return errorForStatus("append", result.status(), command);
+        if (result.status() == 409 && result.streamClosed()) {
+            return errorNode(type, 409, "STREAM_CLOSED", "Stream is closed: " + path);
         }
+        if (result.status() >= 400) return errorForStatus(type, result.status(), command);
 
-        Map<String, Object> out = successNode("append");
+        Map<String, Object> out = successNode(type);
         out.put("status", normalizeSuccessStatus(result.status()));
         if (result.nextOffset() != null) {
-            out.put("offset", result.nextOffset().value());
+            out.put(close ? "finalOffset" : "offset", result.nextOffset().value());
         }
+        if (result.producerSeq() != null) out.put("producerSeq", result.producerSeq());
+        if (producer != null && !close) out.put("duplicate", result.status() == 204);
         return out;
+    }
+
+    private AppendResult appendWithProducer(URI uri, String contentType, Map<String, String> headers, byte[] body,
+                                            ProducerState producer) throws Exception {
+        headers.put("Producer-Epoch", Long.toString(producer.epoch()));
+        headers.put("Producer-Seq", Long.toString(producer.seq()));
+        return append(uri, contentType, headers, body);
+    }
+
+    private AppendResult append(URI uri, String contentType, Map<String, String> headers, byte[] body) throws Exception {
+        return executeWithRetries(
+                () -> client.append(new AppendRequest(uri, contentType, headers, new ByteArrayInputStream(body))),
+                AppendResult::status, false);
+    }
+
+    private static byte[] producerBody(Map<String, Object> command, String contentType) throws JsonException {
+        List<?> items = command.get("items") instanceof List<?> batch ? batch : List.of(command.get("data"));
+        if (contentType.contains("application/json")) {
+            List<Object> values = new ArrayList<>();
+            for (Object item : items) values.add(JSON.readValue((String) item, Object.class));
+            return JSON.writeBytes(values);
+        }
+        StringBuilder data = new StringBuilder();
+        for (Object item : items) data.append((String) item);
+        return data.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private Map<String, Object> handleRead(Map<String, Object> command) throws Exception {
@@ -246,20 +330,20 @@ public final class ClientConformanceAdapter {
         boolean waitForUpToDate = booleanValue(command, "waitForUpToDate");
 
         if ("long-poll".equals(live)) {
-            return readLive(uri, offset, false, timeoutMs, maxChunks, waitForUpToDate);
+            return readLive(uri, offset, false, timeoutMs, maxChunks, waitForUpToDate || !command.containsKey("maxChunks"));
         }
         if ("sse".equals(live)) {
             return readLive(uri, offset, true, timeoutMs, maxChunks, waitForUpToDate);
         }
-        return readCatchUp(uri, offset);
+        return readCatchUp(uri, offset, command);
     }
 
-    private Map<String, Object> readCatchUp(URI uri, Offset offset) throws Exception {
+    private Map<String, Object> readCatchUp(URI uri, Offset offset, Map<String, Object> command) throws Exception {
         ReadRequest request = new ReadRequest(uri, offset, null);
-        ReadResult result = executeWithRetries(() -> client.readCatchUp(request), ReadResult::status);
+        ReadResult result = executeWithRetries(() -> client.readCatchUp(request), ReadResult::status, true);
 
         if (result.status() >= 400) {
-            return errorForStatus("read", result.status(), null);
+            return errorForStatus("read", result.status(), command);
         }
 
         Map<String, Object> out = successNode("read");
@@ -269,6 +353,9 @@ public final class ClientConformanceAdapter {
 
         byte[] body = result.body();
         if (body != null && body.length > 0) {
+            if (result.contentType() != null && result.contentType().contains("application/json")) {
+                JSON.readList(body, Object.class);
+            }
             Map<String, Object> chunk = new LinkedHashMap<>();
             chunk.put("data", new String(body, StandardCharsets.UTF_8));
             if (result.nextOffset() != null) {
@@ -281,6 +368,7 @@ public final class ClientConformanceAdapter {
             out.put("offset", result.nextOffset().value());
         }
         out.put("upToDate", result.upToDate());
+        out.put("streamClosed", result.streamClosed());
         return out;
     }
 
@@ -312,35 +400,26 @@ public final class ClientConformanceAdapter {
                 }
 
                 if (item instanceof StreamEvent.Data data) {
+                    // Allow the final chunk's control and completion signals through before stopping.
+                    if (state.chunks.size() >= state.maxChunks) {
+                        state.finish();
+                        return;
+                    }
                     String payload = decodeUtf8(data.bytes());
                     state.chunks.add(new Chunk(payload));
-                    int count = state.chunkCount.incrementAndGet();
-                    if (count >= state.maxChunks) {
-                        state.finish();
-                    }
+                    state.upToDate.set(false);
                     return;
                 }
 
                 if (item instanceof StreamEvent.Control control) {
-                    String nextOffset = control.streamNextOffset().value();
-                    state.lastOffset.set(nextOffset);
-
-                    Chunk last = state.lastChunk();
-                    if (last != null && last.offset == null) {
-                        last.offset = nextOffset;
-                    }
-
-                    if (sse && state.waitForUpToDate && isUpToDate(uri, nextOffset)) {
-                        state.upToDate.set(true);
-                        state.finish();
-                    }
+                    state.recordOffset(control.streamNextOffset());
                     return;
                 }
 
                 if (item instanceof StreamEvent.UpToDate upToDate) {
                     state.upToDate.set(true);
-                    state.lastOffset.set(upToDate.nextOffset().value());
-                    if (state.waitForUpToDate) {
+                    state.recordOffset(upToDate.nextOffset());
+                    if (state.waitForUpToDate || state.chunks.size() >= state.maxChunks) {
                         state.finish();
                     }
                 }
@@ -354,6 +433,8 @@ public final class ClientConformanceAdapter {
 
             @Override
             public void onComplete() {
+                state.closed = true;
+                state.upToDate.set(true);
                 state.finish();
             }
         });
@@ -361,7 +442,7 @@ public final class ClientConformanceAdapter {
         boolean completed = state.done.await(timeoutMs, TimeUnit.MILLISECONDS);
         if (!completed) {
             state.timedOut = true;
-            state.cancel();
+            state.finish();
         }
 
         if (state.error.get() != null) {
@@ -374,7 +455,8 @@ public final class ClientConformanceAdapter {
         }
 
         Map<String, Object> out = successNode("read");
-        out.put("status", 200);
+        out.put("status", !sse && state.chunks.isEmpty() ? 204 : 200);
+        out.put("streamClosed", state.closed);
         List<Map<String, Object>> chunks = new ArrayList<>();
         for (Chunk chunk : state.chunks) {
             Map<String, Object> c = new LinkedHashMap<>();
@@ -411,6 +493,7 @@ public final class ClientConformanceAdapter {
         }
 
         Map<String, Object> out = successNode("head");
+        out.put("streamClosed", result.streamClosed());
         out.put("status", 200);
         if (result.nextOffset() != null) {
             out.put("offset", result.nextOffset().value());
@@ -438,6 +521,7 @@ public final class ClientConformanceAdapter {
 
         client.delete(uri);
         contentTypes.remove(path);
+        producers.keySet().removeIf(key -> key.path().equals(path));
 
         Map<String, Object> out = successNode("delete");
         out.put("status", 200);
@@ -580,7 +664,7 @@ public final class ClientConformanceAdapter {
 
     private static Map<String, Object> errorForStatus(String commandType, int status, Map<String, Object> command) {
         String code = errorCodeForStatus(commandType, status, command);
-        return errorNode(commandType, status, code, "HTTP " + status);
+        return errorNode(commandType, status, code, "HTTP " + status + " for " + text(command, "path"));
     }
 
     private static Map<String, Object> errorNode(String commandType, Integer status, String errorCode, String message) {
@@ -601,7 +685,9 @@ public final class ClientConformanceAdapter {
         String message = error.getMessage() == null ? error.toString() : error.getMessage();
         Integer status = null;
 
-        if (isTimeout(error)) {
+        if (error instanceof JsonException || ("read".equals(commandType) && error instanceof IllegalArgumentException)) {
+            code = "PARSE_ERROR";
+        } else if (isTimeout(error)) {
             code = "TIMEOUT";
         } else if (isNetworkError(error)) {
             code = "NETWORK_ERROR";
@@ -669,31 +755,17 @@ public final class ClientConformanceAdapter {
         return status;
     }
 
-    private boolean isUpToDate(URI uri, String offset) {
-        try {
-            HeadResult head = client.head(uri);
-            if (head.status() >= 400 || head.nextOffset() == null) {
-                return false;
-            }
-            return head.nextOffset().value().equals(offset);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static <T> T executeWithRetries(CallableWithStatus<T> callable, StatusExtractor<T> statusExtractor) throws Exception {
-        int attempt = 0;
-        T result = null;
-        while (attempt < MAX_RETRIES) {
-            attempt++;
-            result = callable.call();
-            int status = statusExtractor.status(result);
-            if (!shouldRetry(status) || attempt >= MAX_RETRIES) {
-                return result;
+    private static <T> T executeWithRetries(CallableWithStatus<T> callable, StatusExtractor<T> statusExtractor,
+                                            boolean retryNetworkErrors) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                T result = callable.call();
+                if (!shouldRetry(statusExtractor.status(result)) || attempt >= MAX_RETRIES) return result;
+            } catch (IOException e) {
+                if (!retryNetworkErrors || attempt >= MAX_RETRIES) throw e;
             }
             Thread.sleep(RETRY_DELAY_MS);
         }
-        return result;
     }
 
     private static boolean shouldRetry(int status) {
@@ -721,7 +793,6 @@ public final class ClientConformanceAdapter {
 
     private static final class LiveReadState {
         private final List<Chunk> chunks = new ArrayList<>();
-        private final AtomicInteger chunkCount = new AtomicInteger();
         private final AtomicReference<String> lastOffset = new AtomicReference<>();
         private final AtomicBoolean upToDate = new AtomicBoolean(false);
         private final AtomicBoolean finished = new AtomicBoolean(false);
@@ -729,6 +800,7 @@ public final class ClientConformanceAdapter {
         private final CountDownLatch done = new CountDownLatch(1);
         private volatile Flow.Subscription subscription;
         private volatile boolean timedOut;
+        private volatile boolean closed;
 
         private final int maxChunks;
         private final boolean waitForUpToDate;
@@ -752,11 +824,12 @@ public final class ClientConformanceAdapter {
             }
         }
 
-        private Chunk lastChunk() {
-            if (chunks.isEmpty()) {
-                return null;
+        private void recordOffset(Offset offset) {
+            lastOffset.set(offset.value());
+            if (!chunks.isEmpty()) {
+                Chunk last = chunks.get(chunks.size() - 1);
+                if (last.offset == null) last.offset = offset.value();
             }
-            return chunks.get(chunks.size() - 1);
         }
     }
 }

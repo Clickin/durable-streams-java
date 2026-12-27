@@ -15,6 +15,7 @@ public final class StreamMetadata {
     private final Offset nextOffset;
     private final Optional<Long> ttlSecondsRemaining;
     private final Optional<Instant> expiresAt;
+    private final boolean closed;
 
     /**
      * Creates a new metadata instance.
@@ -32,6 +33,18 @@ public final class StreamMetadata {
             Long ttlSecondsRemaining,
             Instant expiresAt
     ) {
+        this(internalStreamId, config, nextOffset, ttlSecondsRemaining, expiresAt, false);
+    }
+
+    public StreamMetadata(
+            String internalStreamId,
+            StreamConfig config,
+            Offset nextOffset,
+            Long ttlSecondsRemaining,
+            Instant expiresAt,
+            boolean closed
+    ) {
+        this.closed = closed;
         this.internalStreamId = Objects.requireNonNull(internalStreamId, "internalStreamId");
         this.config = Objects.requireNonNull(config, "config");
         this.nextOffset = Objects.requireNonNull(nextOffset, "nextOffset");
@@ -39,6 +52,10 @@ public final class StreamMetadata {
         this.expiresAt = Optional.ofNullable(expiresAt);
     }
 
+
+    public boolean closed() {
+        return closed;
+    }
 
     public String internalStreamId() {
         return internalStreamId;

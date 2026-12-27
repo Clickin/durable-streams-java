@@ -11,7 +11,6 @@ import io.micronaut.http.HttpResponse;
 import io.micronaut.http.HttpStatus;
 import io.micronaut.http.MediaType;
 import io.micronaut.http.MutableHttpResponse;
-import jakarta.annotation.Nonnull;
 import org.reactivestreams.Publisher;
 
 import java.io.ByteArrayInputStream;
@@ -62,7 +61,7 @@ public final class DurableStreamsMicronautAdapter {
             return out.body(bytes.bytes());
         }
         if (body instanceof ResponseBody.FileRegion region) {
-            return out.body(openRegionStream(region.region()));
+            return out.body(region.region().openStream());
         }
         if (body instanceof ResponseBody.Sse sse) {
             Publisher<String> stream = toTextPublisher(sse.publisher());
@@ -151,8 +150,12 @@ public final class DurableStreamsMicronautAdapter {
 
     private static Publisher<String> toTextPublisher(Flow.Publisher<SseFrame> publisher) {
         return subscriber -> publisher.subscribe(new Flow.Subscriber<>() {
+            private Flow.Subscription upstream;
+            private String pendingData = "";
+
             @Override
             public void onSubscribe(Flow.Subscription subscription) {
+                upstream = subscription;
                 subscriber.onSubscribe(new org.reactivestreams.Subscription() {
                     @Override
                     public void request(long n) {
@@ -168,7 +171,15 @@ public final class DurableStreamsMicronautAdapter {
 
             @Override
             public void onNext(SseFrame item) {
-                subscriber.onNext(item.render());
+                if ("data".equals(item.event())) {
+                    pendingData = item.render();
+                    // One downstream item includes the following control frame.
+                    upstream.request(1);
+                    return;
+                }
+                String batch = pendingData + item.render();
+                pendingData = "";
+                subscriber.onNext(batch);
             }
 
             @Override
@@ -181,41 +192,5 @@ public final class DurableStreamsMicronautAdapter {
                 subscriber.onComplete();
             }
         });
-    }
-
-    private static java.io.InputStream openRegionStream(io.github.clickin.server.spi.ReadOutcome.FileRegion region) {
-        try {
-            java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(region.path(), java.nio.file.StandardOpenOption.READ);
-            channel.position(region.position());
-            java.io.InputStream in = java.nio.channels.Channels.newInputStream(channel);
-            return new java.io.FilterInputStream(in) {
-                private long remaining = region.length();
-
-                @Override
-                public int read() throws java.io.IOException {
-                    if (remaining <= 0) return -1;
-                    int value = super.read();
-                    if (value >= 0) remaining--;
-                    return value;
-                }
-
-                @Override
-                public int read(@Nonnull byte[] b, int off, int len) throws java.io.IOException {
-                    if (remaining <= 0) return -1;
-                    int toRead = (int) Math.min(len, remaining);
-                    int read = super.read(b, off, toRead);
-                    if (read > 0) remaining -= read;
-                    return read;
-                }
-
-                @Override
-                public void close() throws java.io.IOException {
-                    super.close();
-                    channel.close();
-                }
-            };
-        } catch (java.io.IOException e) {
-            return java.io.InputStream.nullInputStream();
-        }
     }
 }

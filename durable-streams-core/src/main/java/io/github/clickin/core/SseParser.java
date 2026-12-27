@@ -42,18 +42,15 @@ public final class SseParser implements AutoCloseable {
             if (line.startsWith("event:")) {
                 eventType = line.substring("event:".length()).trim();
             } else if (line.startsWith("data:")) {
-                data.append(line.substring("data:".length()).trim()).append("\n");
+                int start = line.startsWith("data: ") ? 6 : 5;
+                data.append(line, start, line.length()).append('\n');
             }
         }
 
         if (!seenAny) return null;
-        return new Event(eventType, stripTrailingNewline(data.toString()));
-    }
-
-    private static String stripTrailingNewline(String s) {
-        int len = s.length();
-        while (len > 0 && (s.charAt(len - 1) == '\n' || s.charAt(len - 1) == '\r')) len--;
-        return s.substring(0, len);
+        // Remove the separator appended by the parser, not newlines in the payload.
+        if (!data.isEmpty()) data.setLength(data.length() - 1);
+        return new Event(eventType, data.toString());
     }
 
     @Override

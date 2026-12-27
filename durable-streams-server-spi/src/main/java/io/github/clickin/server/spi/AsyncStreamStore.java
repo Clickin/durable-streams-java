@@ -14,6 +14,9 @@ import java.util.concurrent.CompletableFuture;
  * <p>This is the async counterpart to {@link StreamStore}. All operations return
  * {@link CompletableFuture} and complete asynchronously without blocking the calling thread.
  *
+ * <p>Writes can consume the supplied buffer without copying. Do not modify or reuse its
+ * backing storage until the write finishes. Cancelling a future does not stop an in-flight write.
+ *
  * <p>Implementations may use virtual threads with blocking I/O, or true async I/O.
  * On common platforms {@link java.nio.channels.AsynchronousFileChannel} uses a thread pool,
  * so virtual threads are the recommended approach for scalable blocking I/O.
@@ -48,6 +51,12 @@ public interface AsyncStreamStore {
      */
     CompletableFuture<AppendOutcome> append(URI url, String contentType, String streamSeq, ByteBuffer body);
 
+    /** Asynchronous counterpart of the atomic append/close operation in {@link StreamStore}. */
+    default CompletableFuture<AppendOutcome> append(URI url, String contentType, String streamSeq, ByteBuffer body, boolean close) {
+        if (!close) return append(url, contentType, streamSeq, body);
+        return CompletableFuture.completedFuture(new AppendOutcome(AppendOutcome.Status.NOT_SUPPORTED, null, "stream closure not supported"));
+    }
+
     /**
      * Delete a stream.
      *
@@ -80,7 +89,7 @@ public interface AsyncStreamStore {
      * <p>Unlike the blocking {@link StreamStore#await}, this method returns immediately
      * and the returned future completes when:
      * <ul>
-     *   <li>Data becomes available (completes with {@code true})</li>
+     *   <li>Data becomes available or stream closes (completes with {@code true})</li>
      *   <li>Timeout expires (completes with {@code false})</li>
      *   <li>Stream is deleted or not found (completes with {@code false})</li>
      * </ul>
@@ -90,7 +99,7 @@ public interface AsyncStreamStore {
      * @param url stream URL
      * @param startOffset position to wait for data at
      * @param timeout maximum time to wait
-     * @return future completing with true if data available, false if timeout
+     * @return future completing with true if data available or stream closed, false if timeout
      */
     CompletableFuture<Boolean> await(URI url, Offset startOffset, Duration timeout);
 }

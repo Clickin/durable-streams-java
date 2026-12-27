@@ -22,6 +22,8 @@ public final class Protocol {
     public static final String H_STREAM_NEXT_OFFSET = "Stream-Next-Offset";
     public static final String H_STREAM_UP_TO_DATE = "Stream-Up-To-Date";
     public static final String H_STREAM_CURSOR = "Stream-Cursor";
+    public static final String H_STREAM_CLOSED = "Stream-Closed";
+    public static final String H_STREAM_SSE_DATA_ENCODING = "Stream-SSE-Data-Encoding";
     public static final String H_STREAM_TTL = "Stream-TTL";
     public static final String H_STREAM_EXPIRES_AT = "Stream-Expires-At";
     public static final String H_STREAM_SEQ = "Stream-Seq";
@@ -37,6 +39,9 @@ public final class Protocol {
 
     /** Sentinel offset that represents "from the start of the stream". */
     public static final String OFFSET_BEGINNING = "-1";
+
+    /** Sentinel offset that represents the current tail of the stream. */
+    public static final String OFFSET_NOW = "now";
 
     /** Canonical boolean textual value used by the protocol for true. */
     public static final String BOOL_TRUE = "true";

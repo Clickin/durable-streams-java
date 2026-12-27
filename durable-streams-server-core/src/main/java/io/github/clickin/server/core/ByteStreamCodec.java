@@ -2,15 +2,15 @@ package io.github.clickin.server.core;
 
 import io.github.clickin.server.spi.StreamCodec;
 
-import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Objects;
 
 /**
  * Default codec for all non-JSON content types.
  *
- * <p>State is a simple byte buffer; offset semantics are byte positions.
+ * <p>Offsets are byte positions in a segmented buffer.
  */
 public final class ByteStreamCodec implements StreamCodec {
 
@@ -26,58 +26,85 @@ public final class ByteStreamCodec implements StreamCodec {
 
     @Override
     public State createEmpty() {
-        return new StateImpl(new ByteArrayOutputStream());
+        return new StateImpl();
     }
 
     @Override
     public void applyInitial(State state, InputStream body) throws Exception {
         Objects.requireNonNull(state, "state");
-        if (body == null) return;
-        byte[] b = readAllBytes(body);
-        if (b.length == 0) return;
-        ((StateImpl) state).buf.writeBytes(b);
+        if (body != null) ((StateImpl) state).write(body);
     }
 
     @Override
     public void append(State state, InputStream body) throws Exception {
         Objects.requireNonNull(state, "state");
-        if (body == null) throw new IllegalArgumentException("empty body");
-        byte[] b = readAllBytes(body);
-        if (b.length == 0) throw new IllegalArgumentException("empty body");
-        ((StateImpl) state).buf.writeBytes(b);
+        if (body == null || !((StateImpl) state).write(body)) throw new IllegalArgumentException("empty body");
     }
 
     @Override
     public ReadChunk read(State state, long start, int limit) {
         Objects.requireNonNull(state, "state");
-        if (start < 0) start = 0;
-        StateImpl s = (StateImpl) state;
-        byte[] all = s.buf.toByteArray();
-        int st = (int) Math.min((long) all.length, start);
-        int en = (int) Math.min((long) all.length, (long) st + (long) Math.max(0, limit));
-        byte[] slice = Arrays.copyOfRange(all, st, en);
-        boolean upToDate = en >= all.length;
-        return new ReadChunk(slice, en, upToDate);
+        return ((StateImpl) state).read(start, limit);
     }
 
     @Override
     public long size(State state) {
-        return ((StateImpl) state).buf.size();
+        return ((StateImpl) state).size();
     }
 
     private static final class StateImpl implements StreamCodec.State {
-        private final ByteArrayOutputStream buf;
+        private static final int FIRST_SIZE = 256;
+        private static final int SEGMENT_SIZE = 8192;
+        private final ArrayList<byte[]> segments = new ArrayList<>();
+        private long size;
 
-        private StateImpl(ByteArrayOutputStream buf) {
-            this.buf = buf;
+        private static int segmentOffset(long position) {
+            return position < FIRST_SIZE ? (int) position : (int) ((position - FIRST_SIZE) % SEGMENT_SIZE);
         }
-    }
 
-    private static byte[] readAllBytes(InputStream in) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int r;
-        while ((r = in.read(buf)) >= 0) out.write(buf, 0, r);
-        return out.toByteArray();
+        synchronized long size() {
+            return size;
+        }
+
+        synchronized boolean write(InputStream body) throws IOException {
+            int originalCount = segments.size();
+            long end = size;
+            try {
+                while (true) {
+                    int offset = segmentOffset(end);
+                    byte[] segment = offset == 0 ? new byte[end == 0 ? FIRST_SIZE : SEGMENT_SIZE]
+                            : segments.get(segments.size() - 1);
+                    int n = body.read(segment, offset, segment.length - offset);
+                    if (n < 0) break;
+                    if (n == 0) continue;
+                    if (offset == 0) segments.add(segment);
+                    end += n;
+                }
+            } catch (IOException | RuntimeException | Error e) {
+                // The old tail's unused bytes stay invisible until overwritten by a successful write.
+                segments.subList(originalCount, segments.size()).clear();
+                throw e;
+            }
+            if (end == size) return false;
+            size = end;
+            return true;
+        }
+
+        synchronized ReadChunk read(long start, int limit) {
+            long from = Math.min(size, Math.max(0, start));
+            int length = (int) Math.min(size - from, Math.max(0, limit));
+            byte[] snapshot = new byte[length];
+            int index = from < FIRST_SIZE ? 0 : 1 + (int) ((from - FIRST_SIZE) / SEGMENT_SIZE);
+            int offset = segmentOffset(from);
+            int copied = 0;
+            while (copied < length) {
+                byte[] segment = segments.get(index++);
+                int n = Math.min(segment.length - offset, length - copied);
+                System.arraycopy(segment, offset, snapshot, copied, n);
+                copied += n;
+                offset = 0;
+            }
+            return new ReadChunk(snapshot, from + length, from + length == size);
+        }
     }
 }

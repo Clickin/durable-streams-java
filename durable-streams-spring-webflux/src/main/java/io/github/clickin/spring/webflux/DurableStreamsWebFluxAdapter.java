@@ -3,30 +3,27 @@ package io.github.clickin.spring.webflux;
 import io.github.clickin.server.core.DurableStreamsHandler;
 import io.github.clickin.server.core.HttpMethod;
 import io.github.clickin.server.core.ResponseBody;
-import org.springframework.core.io.InputStreamResource;
+import io.github.clickin.server.core.SseFrame;
+import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.web.reactive.function.BodyInserters;
+import org.springframework.http.ZeroCopyHttpOutputMessage;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
+import reactor.adapter.JdkFlowAdapter;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.io.ByteArrayInputStream;
-import java.io.FilterInputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.channels.Channels;
-import java.nio.channels.FileChannel;
+import java.nio.channels.AsynchronousFileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Flow;
+import java.util.stream.Collectors;
 
 /**
  * Spring WebFlux functional handler adapter for Durable Streams.
@@ -82,82 +79,30 @@ public final class DurableStreamsWebFluxAdapter {
             return builder.bodyValue(bytes.bytes());
         }
         if (body instanceof ResponseBody.FileRegion region) {
-            return builder.body(BodyInserters.fromResource(openRegionResource(region.region())));
+            var file = region.region();
+            return builder.contentLength(file.length()).body((out, context) -> {
+                if (file.length() == 0) return out.setComplete();
+                if (out instanceof ZeroCopyHttpOutputMessage nativeResponse) {
+                    return nativeResponse.writeWith(file.path(), file.position(), file.length());
+                }
+                Flux<DataBuffer> data = DataBufferUtils.readAsynchronousFileChannel(
+                        () -> AsynchronousFileChannel.open(file.path()), file.position(), out.bufferFactory(),
+                        Math.min(file.length(), 64 * 1024));
+                return out.writeWith(DataBufferUtils.takeUntilByteCount(data, file.length())
+                        .subscribeOn(Schedulers.boundedElastic()));
+            });
         }
         if (body instanceof ResponseBody.Sse sse) {
-            Flux<DataBuffer> stream = fluxFrom(sse.publisher())
-                    .map(frame -> DATA_BUFFER_FACTORY.wrap(frame.render().getBytes(StandardCharsets.UTF_8)));
+            Flux<DataBuffer> stream = JdkFlowAdapter.flowPublisherToFlux(sse.publisher())
+                    .bufferUntil(frame -> "control".equals(frame.event()))
+                    .map(batch -> batch.stream().map(SseFrame::render).collect(Collectors.joining()))
+                    .map(text -> DATA_BUFFER_FACTORY.wrap(text.getBytes(StandardCharsets.UTF_8)));
 
             return builder.headers(headers -> {
                 headers.set(HttpHeaders.CONTENT_TYPE, MediaType.TEXT_EVENT_STREAM_VALUE);
                 headers.remove(HttpHeaders.CONTENT_LENGTH);
-            }).body(stream, DataBuffer.class);
+            }).body((out, context) -> out.writeAndFlushWith(stream.map(Mono::just)));
         }
         return builder.build();
-    }
-
-    private static <T> Flux<T> fluxFrom(Flow.Publisher<T> publisher) {
-        return Flux.create(sink -> publisher.subscribe(new Flow.Subscriber<>() {
-            private Flow.Subscription subscription;
-
-            @Override
-            public void onSubscribe(Flow.Subscription subscription) {
-                this.subscription = subscription;
-                sink.onCancel(subscription::cancel);
-                subscription.request(Long.MAX_VALUE);
-            }
-
-            @Override
-            public void onNext(T item) {
-                sink.next(item);
-            }
-
-            @Override
-            public void onError(Throwable throwable) {
-                sink.error(throwable);
-            }
-
-            @Override
-            public void onComplete() {
-                sink.complete();
-            }
-        }));
-    }
-
-    private static InputStreamResource openRegionResource(io.github.clickin.server.spi.ReadOutcome.FileRegion region) {
-        try {
-            FileChannel channel = FileChannel.open(region.path(), StandardOpenOption.READ);
-            channel.position(region.position());
-            InputStream baseStream = Channels.newInputStream(channel);
-            InputStream in = new FilterInputStream(baseStream) {
-                private long remaining = region.length();
-
-                @Override
-                public int read() throws IOException {
-                    if (remaining <= 0) return -1;
-                    int value = super.read();
-                    if (value >= 0) remaining--;
-                    return value;
-                }
-
-                @Override
-                public int read(byte[] b, int off, int len) throws IOException {
-                    if (remaining <= 0) return -1;
-                    int toRead = (int) Math.min(len, remaining);
-                    int read = super.read(b, off, toRead);
-                    if (read > 0) remaining -= read;
-                    return read;
-                }
-
-                @Override
-                public void close() throws IOException {
-                    super.close();
-                    channel.close();
-                }
-            };
-            return new InputStreamResource(in);
-        } catch (IOException e) {
-            return new InputStreamResource(InputStream.nullInputStream());
-        }
     }
 }

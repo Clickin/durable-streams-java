@@ -44,6 +44,34 @@ class BlockingFileStreamStoreTest {
     }
 
     @Test
+    void closeAndFinalOffsetSurviveReopen() throws Exception {
+        store.create(URL, new StreamConfig(TEXT_CT, null, null), null);
+        var result = store.append(URL, TEXT_CT, null, new ByteArrayInputStream(new byte[]{1, 2}), true);
+        store.close();
+        store = new BlockingFileStreamStore(tempDir);
+
+        assertTrue(store.head(URL).orElseThrow().closed());
+        assertFalse(store.read(URL, Offset.beginning(), 1).closed());
+        assertTrue(store.read(URL, Offset.beginning(), 2).closed());
+        assertTrue(store.await(URL, result.nextOffset(), Duration.ZERO));
+        assertEquals(AppendOutcome.Status.CLOSED,
+                store.append(URL, TEXT_CT, null, new ByteArrayInputStream(new byte[]{3})).status());
+    }
+
+    @Test
+    void collidingUrlHashesDoNotShareData() throws Exception {
+        URI first = URL.resolve("/Aa");
+        URI second = URL.resolve("/BB");
+        assertEquals(first.toString().hashCode(), second.toString().hashCode());
+        var config = new StreamConfig(TEXT_CT, null, null);
+        store.create(first, config, new ByteArrayInputStream(new byte[]{1}));
+        store.create(second, config, new ByteArrayInputStream(new byte[]{2}));
+        store.delete(first);
+        var region = store.read(second, Offset.beginning(), 1).fileRegion().orElseThrow();
+        assertArrayEquals(new byte[]{2}, java.nio.file.Files.readAllBytes(region.path()));
+    }
+
+    @Test
     void testCreateStream() throws Exception {
         StreamConfig config = new StreamConfig(JSON_CT, null, null);
         CreateOutcome outcome = store.create(URL, config, new ByteArrayInputStream("[]".getBytes(StandardCharsets.UTF_8)));

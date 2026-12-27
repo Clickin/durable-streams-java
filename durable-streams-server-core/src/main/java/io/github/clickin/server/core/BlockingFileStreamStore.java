@@ -39,16 +39,36 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
 
     private static final String DATA_FILE = "data.bin";
     private static final byte[] EMPTY_JSON_ARRAY = "[]".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    private static final byte[] NEWLINE = new byte[] { '\n' };
 
     private final Path baseDir;
+    private final Forks forks;
+    private final SharedState state;
+
+    ProducerRegistry producers() {
+        return state.producers;
+    }
+
+    Forks forks() {
+        return forks;
+    }
+
     private final Clock clock;
     private final MetadataStore metadataStore;
     private final StreamCodecRegistry codecs;
     private final Optional<JsonCodec> jsonCodec;
 
-    private final ConcurrentHashMap<URI, ReentrantLock> writeLocks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<URI, ConcurrentLinkedQueue<CompletableFuture<Boolean>>> awaiters = new ConcurrentHashMap<>();
+    // All handles on the same RocksDB must serialize writes and wake each other's readers.
+    private static final class SharedState {
+        final ProducerRegistry producers = new ProducerRegistry();
+        final ConcurrentHashMap<URI, ConcurrentLinkedQueue<CompletableFuture<Boolean>>> awaiters = new ConcurrentHashMap<>();
+        final ReentrantLock[] locks = java.util.stream.Stream.generate(ReentrantLock::new)
+                .limit(256).toArray(ReentrantLock[]::new);
+    }
+
+    private ReentrantLock writeLock(URI url) {
+        return state.locks[Math.floorMod(url.hashCode(), state.locks.length)];
+    }
+
     private static final ConcurrentHashMap<Path, SharedMetadataStore> SHARED_METADATA = new ConcurrentHashMap<>();
 
     /**
@@ -92,6 +112,9 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
         this.baseDir = Objects.requireNonNull(baseDir, "baseDir");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.metadataStore = metadataStore != null ? metadataStore : defaultMetadataStore(baseDir);
+        this.state = this.metadataStore instanceof SharedMetadataStore shared ? shared.state : new SharedState();
+        this.forks = new Forks(this, this.metadataStore instanceof SharedMetadataStore shared
+                ? shared.forks : new ForkMetadata(baseDir));
         this.codecs = Objects.requireNonNull(codecs, "codecs");
         this.jsonCodec = loadJsonCodec();
 
@@ -116,56 +139,80 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
 
     @Override
     public CreateOutcome create(URI url, StreamConfig config, InputStream initialBody) throws Exception {
-        Path streamDir = resolveStreamDir(url);
-        Path dataPath = streamDir.resolve(DATA_FILE);
-        Instant now = clock.instant();
+        return create(url, config, initialBody, null, 0);
+    }
 
-        ReentrantLock lock = writeLocks.computeIfAbsent(url, k -> new ReentrantLock());
+    CreateOutcome createFork(URI url, StreamConfig config, ForkMetadata.Origin origin,
+                             StreamMetadata parent, byte[] initial) throws Exception {
+        Path source = resolveStreamDir(origin.source(), parent.internalStreamId()).resolve(DATA_FILE);
+        long end = origin.offset() + origin.subOffset();
+        if (isJson(config.contentType())) {
+            end = jsonBoundary(source, origin.offset(), origin.subOffset(), decodeOffsetStrict(parent.nextOffset()));
+        }
+        return create(url, config, initial.length == 0 ? null : new ByteArrayInputStream(initial), source, end);
+    }
+
+    private CreateOutcome create(URI url, StreamConfig config, InputStream initialBody,
+                                 Path source, long prefixLength) throws Exception {
+        Instant now = clock.instant();
+        ReentrantLock lock = writeLock(url);
         lock.lock();
         try {
             Optional<FileStreamMetadata> existing = metadataStore.get(url);
             if (existing.isPresent()) {
                 FileStreamMetadata meta = existing.get();
                 if (meta.isExpired(now)) {
-                    deleteStreamSync(url, streamDir);
+                    deleteStreamSync(url, meta);
                 } else {
-                    if (!sameConfig(meta.config(), config)) {
+                    if (meta.closed() != config.closed() || !sameConfig(meta.config(), config)) {
                         return new CreateOutcome(CreateOutcome.Status.EXISTS_CONFLICT, toMetadata(meta, now), meta.nextOffset());
                     }
                     return new CreateOutcome(CreateOutcome.Status.EXISTS_MATCH, toMetadata(meta, now), meta.nextOffset());
                 }
             }
 
-            Files.createDirectories(streamDir);
+            String id = generateStreamId();
+            Path streamDir = resolveStreamDir(url, id);
+            Path dataPath = streamDir.resolve(DATA_FILE);
+            Files.createDirectory(streamDir);
 
-            long dataSize = 0;
-            if (initialBody != null) {
-                try (FileChannel channel = FileChannel.open(dataPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
-                    if (isJson(config.contentType())) {
-                        if (jsonCodec.isPresent()) {
-                            dataSize = appendJson(channel, initialBody);
-                        } else {
-                            byte[] raw = initialBody.readAllBytes();
-                            if (isEmptyJsonArray(raw)) {
-                                dataSize = 0;
-                            } else {
-                                throw new IllegalArgumentException("application/json requires an installed JSON codec module");
+            try {
+                long dataSize;
+                try (FileChannel channel = FileChannel.open(dataPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    if (prefixLength > 0) {
+                        try (FileChannel input = FileChannel.open(source)) {
+                            long copied = 0;
+                            while (copied < prefixLength) {
+                                long n = input.transferTo(copied, prefixLength - copied, channel);
+                                if (n == 0) throw new EOFException("Incomplete fork source");
+                                copied += n;
                             }
                         }
-                    } else {
-                        dataSize = writeBinary(channel, initialBody);
                     }
+                    if (initialBody != null) {
+                        if (!isJson(config.contentType())) {
+                            writeBinary(channel, initialBody);
+                        } else if (jsonCodec.isPresent()) {
+                            appendJson(channel, initialBody);
+                        } else if (!isEmptyJsonArray(initialBody.readAllBytes())) {
+                            throw new IllegalArgumentException("application/json requires an installed JSON codec module");
+                        }
+                    }
+                    dataSize = channel.position();
                 }
-            } else {
-                Files.createFile(dataPath);
+                Offset nextOffset = new Offset(LexiLong.encode(dataSize));
+                FileStreamMetadata meta = new FileStreamMetadata(id, config, nextOffset, resolveExpiresAt(config, now));
+                metadataStore.put(url, meta);
+                return new CreateOutcome(CreateOutcome.Status.CREATED, toMetadata(meta, now), nextOffset);
+            } catch (Exception failure) {
+                try {
+                    Files.deleteIfExists(dataPath);
+                    Files.deleteIfExists(streamDir);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
             }
-
-            Offset nextOffset = new Offset(LexiLong.encode(dataSize));
-            Instant expiresAt = resolveExpiresAt(config, now);
-            FileStreamMetadata meta = new FileStreamMetadata(generateStreamId(), config, nextOffset, expiresAt);
-            metadataStore.put(url, meta);
-
-            return new CreateOutcome(CreateOutcome.Status.CREATED, toMetadata(meta, now), nextOffset);
         } finally {
             lock.unlock();
         }
@@ -173,7 +220,12 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
 
     @Override
     public AppendOutcome append(URI url, String contentType, String streamSeq, InputStream body) throws Exception {
-        ReentrantLock lock = writeLocks.computeIfAbsent(url, k -> new ReentrantLock());
+        return append(url, contentType, streamSeq, body, false);
+    }
+
+    @Override
+    public AppendOutcome append(URI url, String contentType, String streamSeq, InputStream body, boolean close) throws Exception {
+        ReentrantLock lock = writeLock(url);
         lock.lock();
         try {
             Optional<FileStreamMetadata> metaOpt = metadataStore.get(url);
@@ -181,11 +233,16 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
 
             FileStreamMetadata meta = metaOpt.get();
             if (meta.isExpired(clock.instant())) {
-                deleteStreamSync(url, resolveStreamDir(url));
+                deleteStreamSync(url, meta);
                 return new AppendOutcome(AppendOutcome.Status.NOT_FOUND, null, "Stream expired");
             }
 
-            if (!normalizeContentType(meta.config().contentType()).equals(normalizeContentType(contentType))) {
+            if (meta.closed()) {
+                return new AppendOutcome(close && body == null ? AppendOutcome.Status.APPENDED : AppendOutcome.Status.CLOSED,
+                        meta.nextOffset(), null);
+            }
+            if (body == null && !close) return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, "empty body");
+            if (body != null && !normalizeContentType(meta.config().contentType()).equals(normalizeContentType(contentType))) {
                 return new AppendOutcome(AppendOutcome.Status.CONFLICT, null, "Content-Type mismatch");
             }
 
@@ -194,24 +251,22 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
                 return new AppendOutcome(AppendOutcome.Status.CONFLICT, null, "Stream-Seq regression");
             }
 
-            Path dataPath = resolveStreamDir(url).resolve(DATA_FILE);
-            long bytesWritten;
-            long currentSize;
-
-            try (FileChannel channel = FileChannel.open(dataPath, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-                currentSize = channel.position();
-                if (isJson(contentType)) {
-                    bytesWritten = appendJson(channel, body);
-                    if (bytesWritten == 0) {
-                         return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, "empty body");
-                    }
-                } else {
-                    bytesWritten = writeBinary(channel, body);
+            Offset newOffset = meta.nextOffset();
+            if (body != null) {
+                Path dataPath = resolveStreamDir(url, meta.streamId()).resolve(DATA_FILE);
+                long currentSize = decodeOffsetStrict(meta.nextOffset());
+                try (FileChannel channel = FileChannel.open(dataPath, StandardOpenOption.WRITE)) {
+                    // Overwrite any uncommitted bytes left by a failed request.
+                    channel.position(currentSize);
+                    long written = isJson(contentType) ? appendJson(channel, body) : writeBinary(channel, body);
+                    if (written == 0) return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, "empty body");
+                    newOffset = new Offset(LexiLong.encode(currentSize + written));
+                } catch (IllegalArgumentException invalid) {
+                    return new AppendOutcome(AppendOutcome.Status.BAD_REQUEST, null, invalid.getMessage());
                 }
             }
-
-            Offset newOffset = new Offset(LexiLong.encode(currentSize + bytesWritten));
-            FileStreamMetadata newMeta = meta.withNextOffsetAndSeq(newOffset, streamSeq);
+            FileStreamMetadata newMeta = new FileStreamMetadata(meta.streamId(), meta.config(), newOffset,
+                    resolveExpiresAt(meta.config(), clock.instant()), streamSeq != null ? streamSeq : meta.lastSeq(), close);
             metadataStore.put(url, newMeta);
 
             notifyWaiters(url);
@@ -224,31 +279,22 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
 
     @Override
     public boolean delete(URI url) throws Exception {
-        ReentrantLock lock = writeLocks.get(url);
-        if (lock != null) {
-            lock.lock();
-            try {
-                boolean removed = metadataStore.delete(url);
-                deleteStreamSync(url, resolveStreamDir(url));
-                return removed;
-            } finally {
-                lock.unlock();
-            }
-        } else {
-            boolean removed = metadataStore.delete(url);
-            deleteStreamSync(url, resolveStreamDir(url));
-            return removed;
+        ReentrantLock lock = writeLock(url);
+        lock.lock();
+        try {
+            FileStreamMetadata meta = metadataStore.get(url).orElse(null);
+            if (meta == null) return false;
+            deleteStreamSync(url, meta);
+            return true;
+        } finally {
+            lock.unlock();
         }
     }
 
     @Override
-    public Optional<StreamMetadata> head(URI url) throws Exception {
-        Optional<FileStreamMetadata> meta = metadataStore.get(url);
-        if (meta.isPresent() && meta.get().isExpired(clock.instant())) {
-            delete(url);
-            return Optional.empty();
-        }
-        return meta.map(m -> toMetadata(m, clock.instant()));
+    public Optional<StreamMetadata> head(URI url) {
+        Instant now = clock.instant();
+        return metadataStore.get(url).filter(m -> !m.isExpired(now)).map(m -> toMetadata(m, now));
     }
 
     @Override
@@ -258,21 +304,16 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
             return new ReadOutcome(ReadOutcome.Status.NOT_FOUND, null, null, null, false, null, null);
         }
         FileStreamMetadata meta = metaOpt.get();
-        Path dataPath = resolveStreamDir(url).resolve(DATA_FILE);
-
-        if (!Files.exists(dataPath)) {
-            byte[] body = isJson(meta.config().contentType()) ? EMPTY_JSON_ARRAY : new byte[0];
-            return new ReadOutcome(ReadOutcome.Status.OK, body, meta.config().contentType(), startOffset, true, null, null);
-        }
-
+        Path dataPath = resolveStreamDir(url, meta.streamId()).resolve(DATA_FILE);
         long startPos = decodeOffsetStrict(startOffset);
-        long fileSize = Files.size(dataPath);
+        if (meta.config().ttlSeconds().isPresent()) renewTtl(url, meta);
+        long fileSize = decodeOffsetStrict(meta.nextOffset());
 
         if (startPos >= fileSize) {
             byte[] body = isJson(meta.config().contentType()) ? EMPTY_JSON_ARRAY : new byte[0];
             Offset tail = new Offset(LexiLong.encode(fileSize));
             String etag = generateEtag(meta, startPos, fileSize);
-            return new ReadOutcome(ReadOutcome.Status.OK, body, meta.config().contentType(), tail, true, etag, null);
+            return new ReadOutcome(ReadOutcome.Status.OK, body, meta.config().contentType(), tail, true, etag, null, meta.closed());
         }
 
         if (isJson(meta.config().contentType())) {
@@ -282,8 +323,25 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
         }
     }
 
+    private void renewTtl(URI url, FileStreamMetadata snapshot) {
+        ReentrantLock lock = writeLock(url);
+        lock.lock();
+        try {
+            // A concurrent append may have advanced the offset since the read started.
+            FileStreamMetadata current = metadataStore.get(url).orElse(null);
+            if (current == null || !current.streamId().equals(snapshot.streamId())) return;
+            Instant expiry = resolveExpiresAt(current.config(), clock.instant());
+            if (expiry.toEpochMilli() > current.expiresAt().toEpochMilli()) {
+                metadataStore.put(url, new FileStreamMetadata(current.streamId(), current.config(), current.nextOffset(),
+                        expiry, current.lastSeq(), current.closed()));
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private String generateEtag(FileStreamMetadata meta, long start, long end) {
-        return meta.streamId() + ":" + LexiLong.encode(start) + ":" + LexiLong.encode(end);
+        return meta.streamId() + ":" + LexiLong.encode(start) + ":" + LexiLong.encode(end) + (meta.closed() ? ":closed" : "");
     }
 
     private ReadOutcome readBinary(Path path, FileStreamMetadata meta, long start, int limit, long fileSize) {
@@ -296,57 +354,65 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
         Offset nextOffset = new Offset(LexiLong.encode(nextPos));
         String etag = generateEtag(meta, start, nextPos);
 
-        return new ReadOutcome(ReadOutcome.Status.OK, null, meta.config().contentType(), nextOffset, upToDate, etag, null, region);
+        return new ReadOutcome(ReadOutcome.Status.OK, null, meta.config().contentType(), nextOffset, upToDate, etag, null, region, upToDate && meta.closed());
+    }
+
+    // File offsets count NDJSON bytes; sub-offsets count complete records after the anchor.
+    private static long jsonBoundary(Path path, long anchor, long messages, long tail) throws IOException {
+        try (FileChannel file = FileChannel.open(path)) {
+            ByteBuffer buffer = ByteBuffer.allocate(8192);
+            if (anchor > 0) {
+                buffer.limit(1);
+                if (file.read(buffer, anchor - 1) != 1 || buffer.get(0) != '\n') {
+                    throw new IllegalArgumentException("offset is not a JSON message boundary");
+                }
+            }
+            long position = anchor;
+            while (messages > 0 && position < tail) {
+                buffer.clear().limit((int) Math.min(buffer.capacity(), tail - position));
+                int count = file.read(buffer, position);
+                if (count <= 0) throw new EOFException("Incomplete fork source");
+                for (int i = 0; i < count; i++) {
+                    if (buffer.get(i) == '\n' && --messages == 0) return position + i + 1;
+                }
+                position += count;
+            }
+            if (messages > 0) throw new IllegalArgumentException("JSON sub-offset past tail");
+            return anchor;
+        }
     }
 
     private ReadOutcome readJson(Path path, FileStreamMetadata meta, long start, int maxMessages, long fileSize) throws IOException {
         int limit = maxMessages <= 0 ? 100 : maxMessages;
-
-        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
-            channel.position(start);
+        try (FileChannel channel = FileChannel.open(path)) {
             ByteBuffer buffer = ByteBuffer.allocate(8192);
-            ByteArrayOutputStream bodyBuilder = new ByteArrayOutputStream();
-            bodyBuilder.write('[');
-
-            int messagesFound = 0;
-            long currentPos = start;
-            boolean first = true;
-
-            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
-            while (currentPos < fileSize && messagesFound < limit) {
-                buffer.clear();
-                int read = channel.read(buffer);
-                if (read == -1) break;
-                buffer.flip();
-
-                while (buffer.hasRemaining() && messagesFound < limit) {
-                    byte b = buffer.get();
-                    currentPos++;
-                    if (b == '\n') {
-                        if (!first) bodyBuilder.write(',');
-                        bodyBuilder.write(lineBuf.toByteArray());
-                        lineBuf.reset();
-                        messagesFound++;
-                        first = false;
-                    } else {
-                        lineBuf.write(b);
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            body.write('[');
+            int messages = 0;
+            long position = start;
+            while (position < fileSize && messages < limit) {
+                buffer.clear().limit((int) Math.min(buffer.capacity(), fileSize - position));
+                int count = channel.read(buffer, position);
+                if (count <= 0) throw new EOFException("Incomplete JSON stream");
+                byte[] bytes = buffer.array();
+                for (int i = 0; i < count; i++) {
+                    if (bytes[i] != '\n') continue;
+                    bytes[i] = ',';
+                    if (++messages == limit) {
+                        count = i + 1;
+                        break;
                     }
                 }
+                body.write(bytes, 0, count);
+                position += count;
             }
-
-            bodyBuilder.write(']');
-            Offset nextOffset = new Offset(LexiLong.encode(currentPos));
-            String etag = generateEtag(meta, start, currentPos);
-
-            return new ReadOutcome(
-                    ReadOutcome.Status.OK,
-                    bodyBuilder.toByteArray(),
-                    meta.config().contentType(),
-                    nextOffset,
-                    currentPos >= fileSize,
-                    etag,
-                    null
-            );
+            byte[] result = body.toByteArray();
+            if (result[result.length - 1] != ',') throw new EOFException("Incomplete JSON record");
+            result[result.length - 1] = ']';
+            boolean atTail = position == fileSize;
+            return new ReadOutcome(ReadOutcome.Status.OK, result, meta.config().contentType(),
+                    new Offset(LexiLong.encode(position)), atTail, generateEtag(meta, start, position),
+                    null, atTail && meta.closed());
         }
     }
 
@@ -371,38 +437,52 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
 
         JsonCodec codec = requireJsonCodec();
         try {
-            if (codec.isJsonArray(raw)) {
-                List<Object> values = codec.readList(raw, Object.class);
-                if (values.isEmpty()) return 0;
-                long total = 0;
-                for (Object value : values) {
-                    total += writeJsonValue(channel, codec, value);
-                }
-                return total;
-            }
-
             Object value = codec.readValue(raw, Object.class);
-            return writeJsonValue(channel, codec, value);
+            long start = channel.position();
+            if (value instanceof List<?> values) {
+                if (values.isEmpty()) return 0;
+                var output = new BufferedOutputStream(java.nio.channels.Channels.newOutputStream(channel));
+                for (Object item : values) {
+                    output.write(codec.writeBytes(item));
+                    output.write('\n');
+                }
+                output.flush();
+            } else {
+                byte[] bytes = codec.writeBytes(value);
+                writeFully(channel, ByteBuffer.wrap(bytes));
+                writeFully(channel, ByteBuffer.wrap(new byte[]{'\n'}));
+            }
+            return channel.position() - start;
         } catch (JsonException e) {
             throw new IllegalArgumentException("invalid json", e);
         }
     }
 
-    private long writeJsonValue(FileChannel channel, JsonCodec codec, Object value) throws IOException, JsonException {
-        byte[] bytes = codec.writeBytes(value);
-        long written = channel.write(ByteBuffer.wrap(bytes));
-        written += channel.write(ByteBuffer.wrap(NEWLINE));
-        return written;
+    private static void writeFully(FileChannel channel, ByteBuffer data) throws IOException {
+        while (data.hasRemaining()) channel.write(data);
     }
 
     private long writeBinary(FileChannel channel, InputStream in) throws IOException {
+        if (in instanceof ByteBufferInputStream source) {
+            ByteBuffer data = source.drain();
+            int length = data.remaining();
+            writeFully(channel, data);
+            return length;
+        }
+        if (in instanceof ByteArrayInputStream) {
+            // JDK array streams can write the whole payload directly to the channel adapter.
+            long length = in.transferTo(java.nio.channels.Channels.newOutputStream(channel));
+            if (length == 0) throw new IllegalArgumentException("empty body");
+            return length;
+        }
         byte[] buf = new byte[8192];
         long total = 0;
         int read = in.read(buf);
         if (read == -1) throw new IllegalArgumentException("empty body");
         
         while (read != -1) {
-            total += channel.write(ByteBuffer.wrap(buf, 0, read));
+            writeFully(channel, ByteBuffer.wrap(buf, 0, read));
+            total += read;
             read = in.read(buf);
         }
         return total;
@@ -411,31 +491,36 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
     @Override
     public boolean await(URI url, Offset startOffset, Duration timeout) throws Exception {
         CompletableFuture<Boolean> future = new CompletableFuture<>();
-
-        Optional<FileStreamMetadata> meta = metadataStore.get(url);
-        if (meta.isPresent()) {
-            long current = decodeOffset(meta.get().nextOffset());
-            long required = decodeOffsetStrict(startOffset);
-            if (current > required) return true;
-        } else {
-            return false;
+        ReentrantLock lock = writeLock(url);
+        ConcurrentLinkedQueue<CompletableFuture<Boolean>> queue;
+        lock.lock();
+        try {
+            FileStreamMetadata meta = metadataStore.get(url).orElse(null);
+            if (meta == null || meta.isExpired(clock.instant())) return false;
+            if (meta.closed() || decodeOffsetStrict(meta.nextOffset()) > decodeOffsetStrict(startOffset)) return true;
+            queue = state.awaiters.computeIfAbsent(url, k -> new ConcurrentLinkedQueue<>());
+            queue.add(future);
+        } finally {
+            lock.unlock();
         }
-
-        ConcurrentLinkedQueue<CompletableFuture<Boolean>> queue = awaiters.computeIfAbsent(url, k -> new ConcurrentLinkedQueue<>());
-        queue.add(future);
-
         try {
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            future.complete(false);
             return false;
         } finally {
-            queue.remove(future);
+            if (queue.remove(future)) {
+                lock.lock();
+                try {
+                    if (queue.isEmpty()) state.awaiters.remove(url, queue);
+                } finally {
+                    lock.unlock();
+                }
+            }
         }
     }
 
     private void notifyWaiters(URI url) {
-        ConcurrentLinkedQueue<CompletableFuture<Boolean>> queue = awaiters.get(url);
+        ConcurrentLinkedQueue<CompletableFuture<Boolean>> queue = state.awaiters.remove(url);
         if (queue != null) {
             CompletableFuture<Boolean> f;
             while ((f = queue.poll()) != null) {
@@ -461,10 +546,11 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
     @Override
     public void close() throws IOException {
         if (metadataStore instanceof SharedMetadataStore shared) {
-            if (shared.release()) {
-                SHARED_METADATA.remove(shared.metadataDir, shared);
+            SHARED_METADATA.computeIfPresent(shared.metadataDir, (key, current) -> {
+                if (current != shared || !shared.release()) return current;
                 shared.closeDelegate();
-            }
+                return null;
+            });
             return;
         }
         metadataStore.close();
@@ -473,10 +559,13 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
     private static final class SharedMetadataStore implements MetadataStore {
         private final Path metadataDir;
         private final RocksDbMetadataStore delegate;
+        private final ForkMetadata forks;
+        private final SharedState state = new SharedState();
         private final AtomicInteger refCount = new AtomicInteger(1);
 
         private SharedMetadataStore(Path metadataDir) {
             this.metadataDir = metadataDir;
+            this.forks = new ForkMetadata(metadataDir.getParent());
             this.delegate = new RocksDbMetadataStore(metadataDir);
         }
 
@@ -512,22 +601,17 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
         }
     }
 
-    private void deleteStreamSync(URI url, Path dir) throws IOException {
-        writeLocks.remove(url);
-        awaiters.remove(url);
-        if (Files.exists(dir)) {
-            try (var walk = Files.walk(dir)) {
-                walk.sorted(Comparator.reverseOrder())
-                        .forEach(p -> {
-                            try { Files.delete(p); } catch (IOException ignored) {}
-                        });
-            }
-        }
+    private void deleteStreamSync(URI url, FileStreamMetadata meta) throws IOException {
+        Path dir = resolveStreamDir(url, meta.streamId());
+        metadataStore.delete(url);
+        notifyWaiters(url);
+        Files.deleteIfExists(dir.resolve(DATA_FILE));
+        Files.deleteIfExists(dir);
     }
 
-    private Path resolveStreamDir(URI url) {
-        String hash = Integer.toHexString(url.toString().hashCode());
-        return baseDir.resolve(hash);
+    private Path resolveStreamDir(URI url, String id) {
+        // Legacy directories used a 32-bit URL hash, which can collide across streams.
+        return baseDir.resolve(id.startsWith("s-") ? id : Integer.toHexString(url.toString().hashCode()));
     }
 
     private boolean isJson(String contentType) {
@@ -541,11 +625,6 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
         return (idx >= 0 ? ct.substring(0, idx) : ct).trim().toLowerCase();
     }
 
-    private long decodeOffset(Offset off) {
-        if (off == null || "-1".equals(off.value())) return 0;
-        try { return LexiLong.decode(off.value()); } catch (Exception e) { return 0; }
-    }
-
     private long decodeOffsetStrict(Offset off) {
         if (off == null || "-1".equals(off.value())) return 0;
         String val = off.value();
@@ -557,12 +636,12 @@ public final class BlockingFileStreamStore implements StreamStore, AutoCloseable
     }
 
     private String generateStreamId() {
-        return UUID.randomUUID().toString().replace("-", "");
+        return "s-" + UUID.randomUUID();
     }
 
     private StreamMetadata toMetadata(FileStreamMetadata meta, Instant now) {
-        Long ttl = meta.expiresAt() == null ? null : Math.max(0, Duration.between(now, meta.expiresAt()).getSeconds());
-        return new StreamMetadata(meta.streamId(), meta.config(), meta.nextOffset(), ttl, meta.expiresAt());
+        Long ttl = meta.config().ttlSeconds().isEmpty() ? null : Math.max(0, Duration.between(now, meta.expiresAt()).getSeconds());
+        return new StreamMetadata(meta.streamId(), meta.config(), meta.nextOffset(), ttl, meta.config().expiresAt().orElse(null), meta.closed());
     }
 
     private Instant resolveExpiresAt(StreamConfig config, Instant now) {

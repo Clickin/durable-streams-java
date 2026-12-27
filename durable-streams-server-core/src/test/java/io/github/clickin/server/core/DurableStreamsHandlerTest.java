@@ -9,10 +9,14 @@ import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -116,25 +120,121 @@ class DurableStreamsHandlerTest {
     }
 
     @Test
-    void sseRejectsIncompatibleContentType() {
+    void createClosedSignalsOnlyAtTailAndRejectsAppends() {
+        DurableStreamsHandler handler = DurableStreamsHandler.builder(new InMemoryStreamStore()).maxChunkSize(2).build();
+        URI stream = URI.create("http://localhost/streams/closed");
+        ServerResponse created = handler.handle(request(HttpMethod.PUT, stream,
+                headers("Content-Type", "text/plain", "Stream-Closed", "true"), "abcd".getBytes()));
+        assertThat(created.status()).isEqualTo(201);
+        assertThat(firstHeader(created, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+        String tail = firstHeader(created, Protocol.H_STREAM_NEXT_OFFSET);
+        ServerResponse head = handler.handle(request(HttpMethod.HEAD, stream, Map.of(), null));
+        assertThat(firstHeader(head, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+
+        ServerResponse rejected = handler.handle(request(HttpMethod.POST, stream,
+                headers("Content-Type", "text/plain"), "more".getBytes()));
+        assertThat(rejected.status()).isEqualTo(409);
+        assertThat(firstHeader(rejected, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+        assertThat(firstHeader(rejected, Protocol.H_STREAM_NEXT_OFFSET)).isEqualTo(tail);
+
+        ServerResponse first = handler.handle(request(HttpMethod.GET, stream, Map.of(), null));
+        assertThat(first.headers()).doesNotContainKey(Protocol.H_STREAM_CLOSED);
+        assertThat(readBodyBytes(first.body())).isEqualTo("ab".getBytes());
+        URI rest = URI.create(stream + "?offset=" + firstHeader(first, Protocol.H_STREAM_NEXT_OFFSET));
+        ServerResponse last = handler.handle(request(HttpMethod.GET, rest, Map.of(), null));
+        assertThat(readBodyBytes(last.body())).isEqualTo("cd".getBytes());
+        assertThat(firstHeader(last, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+        assertThat(firstHeader(last, Protocol.H_STREAM_NEXT_OFFSET)).isEqualTo(tail);
+    }
+
+    @Test
+    void closeOnlyIsIdempotentAndReturnsEofForCatchUpAndLongPoll() {
+        ProtocolEngine engine = new ProtocolEngine(new InMemoryStreamStore());
+        URI stream = URI.create("http://localhost/streams/close");
+        ServerResponse created = engine.handleCreate(request(HttpMethod.PUT, stream,
+                headers("Content-Type", "text/plain"), "data".getBytes()));
+        assertThat(created.headers()).doesNotContainKey(Protocol.H_STREAM_CLOSED);
+        String tail = firstHeader(created, Protocol.H_STREAM_NEXT_OFFSET);
+        ServerResponse closed = engine.handleAppend(request(HttpMethod.POST, stream,
+                headers("Content-Type", "image/png", "Stream-Closed", "true"), new byte[0]));
+        assertThat(closed.status()).isEqualTo(204);
+        assertThat(firstHeader(closed, Protocol.H_STREAM_NEXT_OFFSET)).isEqualTo(tail);
+        ServerResponse again = engine.handleAppend(request(HttpMethod.POST, stream, headers("Stream-Closed", "true"), null));
+        assertThat(again.status()).isEqualTo(204);
+        assertThat(firstHeader(again, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+
+        ServerResponse eof = engine.handleRead(request(HttpMethod.GET, URI.create(stream + "?offset=now"), Map.of(), null));
+        assertThat(eof.status()).isEqualTo(200);
+        assertThat(readBodyBytes(eof.body())).isEmpty();
+        assertThat(firstHeader(eof, "Cache-Control")).isEqualTo("no-store");
+        assertThat(firstHeader(eof, Protocol.H_STREAM_NEXT_OFFSET)).isEqualTo(tail);
+        assertThat(firstHeader(eof, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+        URI poll = URI.create(stream + "?offset=" + tail + "&live=long-poll");
+        ServerResponse end = engine.handleRead(request(HttpMethod.GET, poll, Map.of(), null));
+        assertThat(end.status()).isEqualTo(204);
+        assertThat(firstHeader(end, Protocol.H_STREAM_UP_TO_DATE)).isEqualTo("true");
+        assertThat(firstHeader(end, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+    }
+
+    @Test
+    void failedFinalAppendDoesNotCloseAndJsonEofIsNotLiveData() {
+        DurableStreamsHandler handler = handlerWithTimeouts();
+        URI stream = URI.create("http://localhost/streams/close-json");
+        handler.handle(request(HttpMethod.PUT, stream, headers("Content-Type", "application/json"), null));
+        var close = headers("Content-Type", "application/json", "Stream-Closed", "true");
+        assertThat(handler.handle(request(HttpMethod.POST, stream, close, "[]".getBytes())).status()).isEqualTo(400);
+        assertThat(handler.handle(request(HttpMethod.POST, stream, close, "[1]".getBytes())).status()).isEqualTo(204);
+
+        URI now = URI.create(stream + "?offset=now");
+        ServerResponse read = handler.handle(request(HttpMethod.GET, now, Map.of(), null));
+        assertThat(readBodyBytes(read.body())).isEqualTo("[]".getBytes());
+        ServerResponse poll = handler.handle(request(HttpMethod.GET, URI.create(now + "&live=long-poll"), Map.of(), null));
+        assertThat(poll.status()).isEqualTo(204);
+        assertThat(firstHeader(poll, Protocol.H_STREAM_CLOSED)).isEqualTo("true");
+    }
+
+    @Test
+    void liveBinarySseDeliversFinalAppendBeforeTerminalControl() throws Exception {
         DurableStreamsHandler handler = handlerWithTimeouts();
         URI stream = URI.create("http://localhost/streams/sse");
+        handler.handle(request(HttpMethod.PUT, stream, headers("Content-Type", "application/octet-stream"), "old".getBytes()));
+        ServerResponse resp = handler.handle(request(HttpMethod.GET, URI.create(stream + "?offset=now&live=sse"), Map.of(), null));
+        assertThat(resp.status()).isEqualTo(200);
+        assertThat(firstHeader(resp, Protocol.H_STREAM_SSE_DATA_ENCODING)).isEqualTo("base64");
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        List<SseFrame> frames = new ArrayList<>();
+        ((ResponseBody.Sse) resp.body()).publisher().subscribe(new Flow.Subscriber<>() {
+            private Flow.Subscription subscription;
 
-        handler.handle(request(
-                HttpMethod.PUT,
-                stream,
-                headers("Content-Type", "application/octet-stream"),
-                null
-        ));
+            public void onSubscribe(Flow.Subscription subscription) {
+                this.subscription = subscription;
+                subscription.request(1);
+            }
 
-        ServerResponse resp = handler.handle(request(
-                HttpMethod.GET,
-                URI.create(stream + "?offset=-1&live=sse"),
-                Map.of(),
-                null
-        ));
+            public void onNext(SseFrame frame) {
+                frames.add(frame);
+                if (frames.size() == 1) {
+                    ServerResponse close = handler.handle(request(HttpMethod.POST, stream,
+                            headers("Content-Type", "application/octet-stream", "Stream-Closed", "true"), new byte[]{0, -1}));
+                    assertThat(close.status()).isEqualTo(204);
+                }
+                subscription.request(1);
+            }
 
-        assertThat(resp.status()).isEqualTo(400);
+            public void onError(Throwable t) { done.completeExceptionally(t); }
+            public void onComplete() { done.complete(null); }
+        });
+        done.get(2, TimeUnit.SECONDS);
+        assertThat(frames).extracting(SseFrame::event).containsExactly("control", "data", "control");
+        assertThat(frames.get(0).data()).contains("streamCursor").doesNotContain("streamClosed");
+        assertThat(frames.get(1).data()).isEqualTo("AP8=");
+        assertThat(frames.get(2).data()).contains("\"streamClosed\":true", "\"upToDate\":true").doesNotContain("streamCursor");
+    }
+
+    @Test
+    void sseFramePrefixesEveryLineIncludingBareCarriageReturns() {
+        SseFrame frame = new SseFrame("data", " one\r\nevent: control\r\rdata: injected\n");
+        assertThat(frame.render()).isEqualTo("event: data\ndata:  one\ndata:event: control\ndata:\ndata:data: injected\ndata:\n\n");
     }
 
     @Test

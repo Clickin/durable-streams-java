@@ -20,6 +20,7 @@ val rocksdbClassifier = extra["rocksdbClassifier"] as String
 dependencies {
     implementation(project(":durable-streams-ktor"))
     implementation(project(":durable-streams-json-jackson"))
+    implementation("io.ktor:ktor-server-cors:3.3.2")
     compileOnly("io.ktor:ktor-server-core:3.3.2")
     compileOnly("io.ktor:ktor-server-netty:3.3.2")
     compileOnly("io.ktor:ktor-server-sse:3.3.2")

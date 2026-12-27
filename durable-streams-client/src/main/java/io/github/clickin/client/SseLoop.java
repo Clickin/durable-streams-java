@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -34,11 +35,13 @@ public final class SseLoop {
     }
 
     public Flow.Publisher<StreamEvent> publisher() {
-        SubmissionPublisher<StreamEvent> pub = new SubmissionPublisher<>();
-        Thread t = new Thread(() -> run(pub), "durable-streams-sse");
-        t.setDaemon(true);
-        t.start();
-        return pub;
+        return subscriber -> {
+            SubmissionPublisher<StreamEvent> pub = new SubmissionPublisher<>(Runnable::run, Flow.defaultBufferSize());
+            pub.subscribe(subscriber);
+            Thread t = new Thread(() -> run(pub), "durable-streams-sse");
+            t.setDaemon(true);
+            t.start();
+        };
     }
 
     private void run(SubmissionPublisher<StreamEvent> pub) {
@@ -53,7 +56,7 @@ public final class SseLoop {
         }
 
         try {
-            while (!pub.isClosed()) {
+            while (pub.hasSubscribers()) {
                 URI url = Urls.withQuery(request.streamUrl(), Map.of(
                         Protocol.Q_LIVE, Protocol.LIVE_SSE,
                         Protocol.Q_OFFSET, cur.value()
@@ -65,22 +68,31 @@ public final class SseLoop {
                 try {
                     TransportResponse<InputStream> resp = transport.sendStream(req);
                     if (resp.status() != 200) {
+                        if (resp.body() != null) resp.body().close();
                         pub.closeExceptionally(new IllegalStateException("sse status=" + resp.status()));
                         return;
                     }
 
+                    boolean base64 = "base64".equalsIgnoreCase(
+                            first(resp.headers(), Protocol.H_STREAM_SSE_DATA_ENCODING).orElse(null));
                     try (SseParser parser = new SseParser(resp.body())) {
                         SseParser.Event ev;
-                        while ((ev = parser.next()) != null) {
+                        while (pub.hasSubscribers() && (ev = parser.next()) != null) {
                             String type = ev.eventType();
                             String data = ev.data();
 
                             if ("data".equals(type)) {
-                                pub.submit(new StreamEvent.Data(java.nio.ByteBuffer.wrap(data.getBytes(StandardCharsets.UTF_8)), streamContentType));
+                                byte[] bytes = base64 ? Base64.getDecoder().decode(data.replace("\n", ""))
+                                        : data.getBytes(StandardCharsets.UTF_8);
+                                pub.submit(new StreamEvent.Data(java.nio.ByteBuffer.wrap(bytes), streamContentType));
                             } else if ("control".equals(type)) {
                                 ControlJson.Control c = ControlJson.parse(data);
                                 cur = new Offset(c.streamNextOffset());
                                 pub.submit(new StreamEvent.Control(cur, Optional.ofNullable(c.streamCursor())));
+                                if (ControlJson.parseStreamClosed(data)) {
+                                    pub.close();
+                                    return;
+                                }
                                 if (ControlJson.parseUpToDate(data)) {
                                     pub.submit(new StreamEvent.UpToDate(cur));
                                 }

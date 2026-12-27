@@ -69,6 +69,11 @@ public final class ControlJson {
         return Boolean.TRUE.equals(value);
     }
 
+    /** A final control event implies the reader is caught up. */
+    public static boolean parseStreamClosed(String json) {
+        return json != null && Boolean.TRUE.equals(extractBoolean(json, "streamClosed"));
+    }
+
     private static String extractString(String json, String key) {
         String k = "\"" + key + "\"";
         int i = json.indexOf(k);

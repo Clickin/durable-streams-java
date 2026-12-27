@@ -2,11 +2,11 @@
 
 [Durable Streams](https://github.com/durable-streams/durable-streams) 프로토콜의 Java 17+ 구현체.
 
-durable-streams 의 적합성 테스트 통과
+이 프로젝트는 서버와 프레임워크 어댑터에 집중합니다. 새 클라이언트를 연동할 때는 [공식 Java 클라이언트](https://github.com/durable-streams/durable-streams/tree/main/packages/client-java)를 참고하세요. 기존 클라이언트 모듈도 계속 사용할 수 있습니다.
 
 > **참고:** 이 라이브러리는 Java 17부터 사용가능하지만, **고성능 동시성 처리와 확장성을 위해 가상 스레드(Virtual Threads)를 지원하는 JDK 21 이상을 강력히 권장합니다.**
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/durable-streams/durable-streams-java)
+[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/Clickin/durable-streams-java)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 [English README](README.md)
@@ -28,7 +28,7 @@ durable-streams 의 적합성 테스트 통과
 
 ## 예제 애플리케이션
 
-다음 모듈은 프레임워크별 어댑터로 전체 프로토콜을 노출하며, 적합성 테스트에 사용됩니다:
+다음 모듈은 프레임워크별 어댑터로 스트림 프로토콜을 노출하며, 적합성 테스트에 사용됩니다:
 
 - `example-micronaut` (포트 4431)
 - `example-quarkus` (포트 4432)
@@ -39,11 +39,15 @@ durable-streams 의 적합성 테스트 통과
 ## 주요 기능 및 아키텍처
 
 - **고성능 파일 스토리지**: Java 21+의 가상 스레드(Virtual Threads) 위에서 동기식 `FileChannel` I/O를 사용하며, 제한된 크기의 전용 I/O 실행기를 통해 플랫폼 스레드 고갈을 방지합니다.
-- **엄격한 동시성 제어**: 스트림별 `ReentrantLock`을 통해 원자적인 append 및 메타데이터 업데이트를 보장합니다..
-- **효율적인 대기 처리**: `ConcurrentLinkedQueue`를 사용한 락-프리(lock-free) 대기 큐로 수천 개 이상의 동시 롱폴링/SSE 연결을 효율적으로 처리합니다.
-- **프로토콜 완벽 준수**: Durable Streams 프로토콜 적합성 테스트 131/131 통과.
+- **파일 전송**: 바이너리 읽기는 지원 환경에서 WebFlux의 `ZeroCopyHttpOutputMessage`, Quarkus의 `PathPart` 또는 Tomcat의 sendfile을 사용합니다. TLS, 압축, 응답 래퍼에 따라 버퍼링이 필요할 수 있습니다. JSON과 SSE는 별도로 인코딩합니다.
+- **비동기 쓰기**: 직접 할당한 `ByteBuffer`를 파일 채널에 바로 전달할 수 있습니다. Future를 취소해도 실제 쓰기가 끝날 때까지 버퍼를 변경하거나 재사용하지 마세요.
+- **동시성 제어**: 파일 쓰기와 롱폴링 대기 등록에 같은 잠금을 사용해 동시에 발생한 쓰기나 종료 알림을 놓치지 않습니다. 잠금 개수는 고정입니다.
+- **서버 적합성 테스트**: `conformance-node/`에서 `npm ci` 후 `npm run test:server`와 `npm run test:fileserver`를 실행합니다. 상위 프로젝트의 기본 테스트를 사용하며 선택 사항인 구독 API 테스트는 제외됩니다.
+    - 읽기·쓰기 시 TTL 갱신, 스트림 종료, `offset=now`
+    - 포크는 지정한 지점까지 데이터를 복사하므로 그만큼 저장 공간이 필요합니다. 스트림별 접근 권한이 다르면 핸들러 호출 전에 대상 쓰기 권한과 `Stream-Forked-From`의 원본 읽기 권한을 모두 확인하세요.
+    - 프로듀서 중복 제거 상태는 메모리에 저장되며 서버 재시작 시 초기화됩니다.
     - 엄격한 바이트 오프셋 추적
-    - 저메모리 스트리밍 JSON 파싱 (Jackson 기본값)
+    - JSON 메시지 스트림 (Jackson 기본값)
     - 정확한 ETag 생성 및 캐시 제어
     - 쓰기 조정을 위한 `Stream-Seq`의 올바른 처리
 
@@ -107,7 +111,7 @@ Java의 `AsynchronousFileChannel`은 **진정한 비동기가 아닙니다**. �
 
 **결론**: **가상 스레드 + 블로킹 I/O**를 선택했습니다. 콜백 복잡성 없이 뛰어난 동시 성능을 제공합니다.
 
-> **참고**: 비동기 NIO 구현은 더 간단하고 빠른 가상 스레드 방식을 위해 제거되었습니다. 원본 벤치마크 코드는 커밋 [`40fba4b`](https://github.com/durable-streams/durable-streams-java/commit/40fba4b432112779bd3d8ef582ded54f836f20c8)를 참조하세요.
+> **참고**: 비동기 NIO 구현은 더 간단하고 빠른 가상 스레드 방식을 위해 제거되었습니다. 원본 벤치마크 코드는 커밋 [`40fba4b`](https://github.com/Clickin/durable-streams-java/commit/40fba4b432112779bd3d8ef582ded54f836f20c8)를 참조하세요.
 
 ## JSON 모드
 

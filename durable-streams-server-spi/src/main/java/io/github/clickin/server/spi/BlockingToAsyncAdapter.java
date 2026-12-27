@@ -2,7 +2,6 @@ package io.github.clickin.server.spi;
 
 import io.github.clickin.core.Offset;
 
-import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -61,7 +60,7 @@ public final class BlockingToAsyncAdapter implements AsyncStreamStore {
     public CompletableFuture<CreateOutcome> create(URI url, StreamConfig config, ByteBuffer initialBody) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return delegate.create(url, config, toInputStream(initialBody));
+                return delegate.create(url, config, ByteBufferInputStream.wrap(initialBody));
             } catch (Exception e) {
                 throw wrapException(e);
             }
@@ -70,9 +69,14 @@ public final class BlockingToAsyncAdapter implements AsyncStreamStore {
 
     @Override
     public CompletableFuture<AppendOutcome> append(URI url, String contentType, String streamSeq, ByteBuffer body) {
+        return append(url, contentType, streamSeq, body, false);
+    }
+
+    @Override
+    public CompletableFuture<AppendOutcome> append(URI url, String contentType, String streamSeq, ByteBuffer body, boolean close) {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                return delegate.append(url, contentType, streamSeq, toInputStream(body));
+                return delegate.append(url, contentType, streamSeq, ByteBufferInputStream.wrap(body), close);
             } catch (Exception e) {
                 throw wrapException(e);
             }
@@ -135,15 +139,6 @@ public final class BlockingToAsyncAdapter implements AsyncStreamStore {
      */
     public Executor executor() {
         return executor;
-    }
-
-    private static ByteArrayInputStream toInputStream(ByteBuffer buffer) {
-        if (buffer == null || !buffer.hasRemaining()) {
-            return null;
-        }
-        byte[] bytes = new byte[buffer.remaining()];
-        buffer.get(bytes);
-        return new ByteArrayInputStream(bytes);
     }
 
     private static RuntimeException wrapException(Exception e) {

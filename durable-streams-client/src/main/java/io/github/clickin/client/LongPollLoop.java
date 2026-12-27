@@ -31,11 +31,13 @@ public final class LongPollLoop {
     }
 
     public Flow.Publisher<StreamEvent> publisher() {
-        SubmissionPublisher<StreamEvent> pub = new SubmissionPublisher<>();
-        Thread t = new Thread(() -> run(pub), "durable-streams-longpoll");
-        t.setDaemon(true);
-        t.start();
-        return pub;
+        return subscriber -> {
+            SubmissionPublisher<StreamEvent> pub = new SubmissionPublisher<>(Runnable::run, Flow.defaultBufferSize());
+            pub.subscribe(subscriber);
+            Thread t = new Thread(() -> run(pub), "durable-streams-longpoll");
+            t.setDaemon(true);
+            t.start();
+        };
     }
 
     private void run(SubmissionPublisher<StreamEvent> pub) {
@@ -44,7 +46,7 @@ public final class LongPollLoop {
         Duration timeout = request.timeout() == null ? DEFAULT_TIMEOUT : request.timeout();
 
         try {
-            while (!pub.isClosed()) {
+            while (pub.hasSubscribers()) {
                 Map<String, String> q = new LinkedHashMap<>();
                 q.put(Protocol.Q_LIVE, Protocol.LIVE_LONG_POLL);
                 q.put(Protocol.Q_OFFSET, cur.value());
@@ -55,20 +57,12 @@ public final class LongPollLoop {
                 TransportResponse<byte[]> resp = transport.sendBytes(req);
                 int status = resp.status();
 
-                if (status == 204) {
-                    Offset next = headerOffset(resp.headers(), Protocol.H_STREAM_NEXT_OFFSET);
-                    if (next != null) cur = next;
-                    cursor = first(resp.headers(), Protocol.H_STREAM_CURSOR).orElse(cursor);
-                    pub.submit(new StreamEvent.UpToDate(cur));
-                    continue;
-                }
-
                 if (status == 304) {
                     cursor = first(resp.headers(), Protocol.H_STREAM_CURSOR).orElse(cursor);
                     continue;
                 }
 
-                if (status != 200) {
+                if (status != 200 && status != 204) {
                     pub.closeExceptionally(new IllegalStateException("long-poll status=" + status));
                     return;
                 }
@@ -81,7 +75,12 @@ public final class LongPollLoop {
                 }
                 if (next != null) cur = next;
 
-                boolean upToDate = Protocol.BOOL_TRUE.equalsIgnoreCase(first(resp.headers(), Protocol.H_STREAM_UP_TO_DATE).orElse("false"));
+                if (JdkDurableStreamsClient.streamClosed(resp)) {
+                    pub.submit(new StreamEvent.Control(cur, Optional.empty()));
+                    pub.close();
+                    return;
+                }
+                boolean upToDate = status == 204 || Headers.isTrue(first(resp.headers(), Protocol.H_STREAM_UP_TO_DATE));
                 if (upToDate) pub.submit(new StreamEvent.UpToDate(cur));
                 cursor = first(resp.headers(), Protocol.H_STREAM_CURSOR).orElse(cursor);
             }

@@ -2,11 +2,11 @@
 
 Java 17+ implementation of the [Durable Streams](https://github.com/durable-streams/durable-streams) protocol.
 
-Passes the durable-streams conformance suite.
+This project focuses on the server and framework adapters. For new client integrations, see the [official Java client](https://github.com/durable-streams/durable-streams/tree/main/packages/client-java). The existing client module remains available.
 
 > **Note:** While this library can run on Java 17, **JDK 21+ is highly recommended** to leverage Virtual Threads for high-concurrency performance and scalability.
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/durable-streams/durable-streams-java)
+[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/Clickin/durable-streams-java)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [Korean README (한국어)](README_ko.md)
 
@@ -27,7 +27,7 @@ Passes the durable-streams conformance suite.
 
 ## Example applications
 
-These modules expose the full protocol via framework-specific adapters and are used in conformance tests:
+These modules expose the stream protocol via framework-specific adapters and are used in conformance tests:
 
 - `example-micronaut` (port 4431)
 - `example-quarkus` (port 4432)
@@ -38,11 +38,15 @@ These modules expose the full protocol via framework-specific adapters and are u
 ## Key Features & Architecture
 
 - **High-Performance File Storage**: Uses synchronous `FileChannel` I/O on Virtual Threads (Java 21+) with a bounded dedicated I/O executor to prevent platform thread starvation.
-- **Strict Concurrency**: Per-stream `ReentrantLock` ensures atomic appends and metadata updates.
-- **Efficient Waiting**: Lock-free await queues (`ConcurrentLinkedQueue`) for thousands of concurrent long-poll/SSE connections.
-- **Protocol Conformance**: Fully compliant with the Durable Streams protocol (131/131 tests passed), including:
+- **File transfers**: For binary reads, WebFlux uses `ZeroCopyHttpOutputMessage`, Quarkus uses `PathPart`, and the servlet adapter requests Tomcat sendfile when available. TLS, compression, and response wrappers can require buffered I/O. JSON and SSE are encoded separately.
+- **Async writes**: Direct `ByteBuffer` input can go straight to the file channel. Keep the buffer unchanged until the write finishes, even if you cancel its future.
+- **Concurrency**: File writes and long-poll registration share a bounded set of locks so readers cannot miss a concurrent append or close.
+- **Server conformance**: Run `npm ci`, then `npm run test:server` and `npm run test:fileserver` in `conformance-node/`. These run the upstream default suite, not the optional subscription API tests.
+    - Sliding TTL on reads and writes, stream closure, and `offset=now`
+    - Forks copy the selected prefix; budget storage for that copy. If streams have separate access rules, authorize reads of `Stream-Forked-From` as well as writes to the target before invoking the handler.
+    - Producer deduplication is in memory and does not survive a server restart.
     - Strict byte-offset tracking
-    - Streaming JSON parsing (Jackson-default) for low memory footprint
+    - JSON message streams (Jackson by default)
     - Correct ETag generation and cache control
     - Proper handling of `Stream-Seq` for writer coordination
 
@@ -105,7 +109,7 @@ Since both approaches use threads internally, Virtual Threads eliminate the call
 
 **Conclusion**: We chose **Virtual Threads + Blocking I/O** as it delivers superior concurrent performance without callback complexity.
 
-> **Note**: The async NIO implementation was removed in favor of the simpler and faster virtual thread approach. See commit [`40fba4b`](https://github.com/durable-streams/durable-streams-java/commit/40fba4b432112779bd3d8ef582ded54f836f20c8) for the original benchmark code.
+> **Note**: The async NIO implementation was removed in favor of the simpler and faster virtual thread approach. See commit [`40fba4b`](https://github.com/Clickin/durable-streams-java/commit/40fba4b432112779bd3d8ef582ded54f836f20c8) for the original benchmark code.
 
 ## JSON mode
 

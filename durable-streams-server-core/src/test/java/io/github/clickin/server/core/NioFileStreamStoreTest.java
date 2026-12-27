@@ -41,6 +41,21 @@ class NioFileStreamStoreTest {
     }
 
     @Test
+    void writesOnlyRemainingBytesOfDirectAndSlicedBuffers() throws Exception {
+        URI url = URI.create("http://localhost/streams/ranges");
+        var direct = ByteBuffer.allocateDirect(4).put(new byte[]{0, 1, 2, 0}).flip().position(1).limit(3);
+        var slice = ByteBuffer.wrap(new byte[]{0, 3, 4, 0}, 1, 2).slice().asReadOnlyBuffer();
+
+        store.create(url, new StreamConfig("application/octet-stream", null, null), direct).get(5, TimeUnit.SECONDS);
+        store.append(url, "application/octet-stream", null, slice).get(5, TimeUnit.SECONDS);
+
+        assertThat(direct.remaining()).isZero();
+        assertThat(slice.remaining()).isZero();
+        var result = store.read(url, Offset.beginning(), 1024).get(5, TimeUnit.SECONDS);
+        assertThat(readBodyBytes(result)).containsExactly(1, 2, 3, 4);
+    }
+
+    @Test
     void createAndReadStream() throws Exception {
         URI url = URI.create("http://localhost/streams/file-test1");
         StreamConfig config = new StreamConfig("application/octet-stream", null, null);
