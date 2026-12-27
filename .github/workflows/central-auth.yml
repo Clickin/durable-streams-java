@@ -28,14 +28,21 @@ jobs:
               raise SystemExit('Central Portal credentials contain surrounding whitespace')
 
           token = base64.b64encode(f'{user}:{password}'.encode()).decode()
-          statuses = []
-          for scheme in ('Bearer', 'Basic'):
+          def check(scheme, agent):
+              headers = {'User-Agent': agent} if agent else {}
+              if scheme:
+                  headers['Authorization'] = f'{scheme} {token}'
               conn = http.client.HTTPSConnection('central.sonatype.com', timeout=15)
-              conn.request('GET', '/api/v1/publisher/deployments?size=1',
-                           headers={'Authorization': f'{scheme} {token}'})
-              status = conn.getresponse().status
+              conn.request('GET', '/api/v1/publisher/deployments?size=1', headers=headers)
+              response = conn.getresponse()
+              kind = 'JSON' if 'application/json' in response.getheader('Content-Type', '') else 'non-JSON'
               conn.close()
-              print(f'{scheme}: HTTP {status}')
-              statuses.append(status)
+              print(f'{scheme or "Anonymous"} ({agent or "no agent"}): HTTP {response.status} {kind}')
+              return response.status
+
+          agent = 'durable-streams-java/central-auth-check'
+          check(None, None)
+          check(None, agent)
+          statuses = [check(scheme, agent) for scheme in ('Bearer', 'Basic')]
           if statuses != [200, 200]:
               raise SystemExit(1)
