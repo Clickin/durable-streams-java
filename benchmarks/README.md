@@ -1,11 +1,11 @@
 # Performance Benchmarks
 
-Benchmark suite for durable-streams-java using the official upstream [@durable-streams/benchmarks](https://github.com/durable-streams/durable-streams/tree/main/packages/benchmarks).
+Benchmark suite for durable-streams-java inspired by the official upstream [@durable-streams/benchmarks](https://github.com/durable-streams/durable-streams/tree/main/packages/benchmarks).
 
 ## Prerequisites
 
 - JDK 21+ (for Virtual Threads optimal performance)
-- Node.js 18+
+- Node.js 20.19+ (20.x) or 22.12+; CI uses Node.js 24
 - Quarkus server running
 
 **First time setup:**

@@ -27,7 +27,7 @@ val rocksdbClassifier = providers.gradleProperty("rocksdbClassifier")
 
 allprojects {
     group = "io.github.clickin"
-    version = providers.gradleProperty("version").getOrElse("0.2.0")
+    version = providers.gradleProperty("version").getOrElse("0.2.1")
 
     extra["rocksdbVersion"] = rocksdbVersion
     extra["rocksdbClassifier"] = rocksdbClassifier

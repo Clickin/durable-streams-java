@@ -1,7 +1,7 @@
 {
   "name": "durable-streams-java-benchmarks",
   "version": "1.0.0",
-  "description": "Performance benchmarks for durable-streams-java using upstream benchmark suite",
+  "description": "Performance benchmarks for durable-streams-java using the Durable Streams client",
   "type": "module",
   "scripts": {
     "bench:inmemory": "vitest bench inmemory.bench.ts",
@@ -9,10 +9,8 @@
     "bench:all": "npm run bench:inmemory && npm run bench:filestore"
   },
   "dependencies": {
-    "@durable-streams/benchmarks": "^0.1.2",
     "@durable-streams/client": "^0.1.2",
-    "cross-env": "^7.0.3",
-    "vitest": "^4.0.0"
+    "vitest": "^4.1.12"
   },
   "devDependencies": {
     "@types/node": "^22.15.21",
