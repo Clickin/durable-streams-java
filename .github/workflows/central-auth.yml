@@ -1,0 +1,41 @@
+name: Check Central Portal authentication
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check credentials against the read-only deployments API
+        env:
+          CENTRAL_PORTAL_USERNAME: ${{ secrets.CENTRAL_PORTAL_USERNAME }}
+          CENTRAL_PORTAL_PASSWORD: ${{ secrets.CENTRAL_PORTAL_PASSWORD }}
+        shell: python
+        run: |
+          import base64
+          import http.client
+          import os
+
+          user = os.environ['CENTRAL_PORTAL_USERNAME']
+          password = os.environ['CENTRAL_PORTAL_PASSWORD']
+          if not user or not password:
+              raise SystemExit('Missing Central Portal credentials')
+          if user != user.strip() or password != password.strip():
+              raise SystemExit('Central Portal credentials contain surrounding whitespace')
+
+          token = base64.b64encode(f'{user}:{password}'.encode()).decode()
+          statuses = []
+          for scheme in ('Bearer', 'Basic'):
+              conn = http.client.HTTPSConnection('central.sonatype.com', timeout=15)
+              conn.request('GET', '/api/v1/publisher/deployments?size=1',
+                           headers={'Authorization': f'{scheme} {token}'})
+              status = conn.getresponse().status
+              conn.close()
+              print(f'{scheme}: HTTP {status}')
+              statuses.append(status)
+          if statuses != [200, 200]:
+              raise SystemExit(1)
